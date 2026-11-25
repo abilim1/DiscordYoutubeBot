@@ -1,6 +1,18 @@
 # Discord music bot
 
-Place the files below in the same folder as `discordbot.py`. The bot needs a Discord token to start. YouTube cookies are optional for public videos and useful when YouTube asks you to sign in.
+Play music from YouTube in a Discord voice channel. Join voice and type `!play Daft Punk One More Time` in text chat. The bot shows up to five matches. Reply with a number within 60 seconds, and it joins your channel to play your pick. If you already have a YouTube link, paste it after `!play` to skip the search.
+
+Each Discord server has its own queue. Friends can add songs while one is playing, use `!queue` to see what's coming up, or use `!skip` to move to the next track. Use `!pause` and `!resume` during playback. Use `!stop` to clear the queue and disconnect the bot.
+
+## Run your own bot
+
+Install Python 3.11 or newer, FFmpeg, and Node.js 24 LTS. Make sure `ffmpeg` and `node` are on your PATH. The bot uses yt-dlp to find YouTube streams, FFmpeg to prepare the audio, and discord.py to send it to voice.
+
+From the folder containing `discordbot.py`, install the Python dependencies:
+
+```sh
+python -m pip install -U "discord.py[voice]" "yt-dlp[default]"
+```
 
 ## Discord token
 
@@ -12,9 +24,11 @@ Create `discord-credentials.json` beside `discordbot.py` and replace the placeho
 }
 ```
 
-Restart the bot after changing the token. For `!` commands to work, enable **Message Content Intent** in the same Bot tab.
+Enable **Message Content Intent** in the same Bot tab so the bot can read `!` commands. Add the bot to your server with access to read and send messages in text chat and to connect and speak in voice. Restart the bot after changing its token.
 
-## YouTube cookies
+## YouTube cookies (optional)
+
+You can try a public video first. If YouTube asks you to sign in, export a session from an account that can play the video.
 
 1. In Chrome, install **Get cookies.txt LOCALLY** using the link in the [yt-dlp cookie FAQ](https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp). In Chrome’s extension details, enable **Allow in Incognito**.
 2. Open a fresh Incognito window with a single tab. Go to YouTube and sign in to the account you want the bot to use.
@@ -24,14 +38,10 @@ Restart the bot after changing the token. For `!` commands to work, enable **Mes
 
 Keep both credential files private. The cookie file contains signed-in session data. The project’s `.gitignore` covers both filenames, but a ZIP of the whole folder can still include them.
 
-## Cache folders
-
-You can skip both cache folders when setting up or copying the bot. yt-dlp creates `yt-dlp-cache/` as needed to reuse YouTube extraction data between requests. The current bot does not use `cache/`. Git ignores both folders.
-
-## Check the setup
+## Start the bot and test playback
 
 1. From the project folder, start the bot with `python discordbot.py`.
-2. In a Discord text channel, send `!cookies`. A **found** response confirms the file is in the expected location. This command checks file presence only.
-3. Join a voice channel and send `!play` followed by a YouTube link. To test signed-in access specifically, choose a video that requires sign-in and that your YouTube account can play.
+2. Join a voice channel and send `!play` followed by a YouTube link in text chat. Keep the Python process running while you listen.
+3. If you configured cookies, send `!cookies` to check that the bot found the file. To test whether the session works, play a video that requires sign-in and that your account can access.
 
 If YouTube asks you to sign in again or the bot reports expired cookies, repeat the export, replace `cookies.txt`, and retry `!play`. The bot reads the updated cookies on the next request, so you can leave it running. [yt-dlp’s YouTube cookie export guide](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies)
