@@ -137,7 +137,7 @@ def resolve_stream(url):
         return info
 
 
-class StreamForbidden(Exception):
+class RetryableStreamOpenError(Exception):
     pass
 
 
@@ -161,7 +161,10 @@ class MusicSource(discord.FFmpegOpusAudio):
         if not packet:
             status = self._process.wait(timeout=2)
             if (status & 0xffffffff) == 0xcccfcb08:  # Windows FFmpeg AVERROR_HTTP_FORBIDDEN
-                raise StreamForbidden("The media server returned HTTP 403.")
+                raise RetryableStreamOpenError("The media server returned HTTP 403.")
+            # Linux keeps only the low byte of the exit status. Several FFmpeg errors share 8.
+            if sys.platform.startswith("linux") and status == 8:
+                raise RetryableStreamOpenError("FFmpeg ended before the first audio frame (exit code 8).")
             raise RuntimeError(f"FFmpeg ended before the first audio frame (exit code {status}).")
         self.first_packet = packet
 
@@ -421,10 +424,10 @@ async def play_track(ctx, vc, request):
         request.title = info["title"]
     try:
         await play_source(ctx, vc, stream_source(info), request)
-    except StreamForbidden:
+    except RetryableStreamOpenError as error:
         if ctx.voice_client is not vc or not vc.is_connected():
             raise RuntimeError("Voice disconnected before playback started.")
-        music_log.info("request=%s retry after HTTP 403", request.status.id)
+        music_log.info("request=%s retrying direct stream with yt-dlp: %s", request.status.id, error)
         await play_retry(ctx, vc, request, use_cookies=True)
 
 
