@@ -6,7 +6,9 @@ Each Discord server has its own queue. Friends can add songs while one is playin
 
 ## Run your own bot
 
-Install Python 3.11 or newer, FFmpeg, and Node.js 24 LTS. Make sure `ffmpeg` and `node` are on your PATH. The bot uses yt-dlp to find YouTube streams, FFmpeg to prepare the audio, and discord.py to send it to voice.
+The bot runs on Python 3.11 or newer. Install FFmpeg for voice playback and make sure `ffmpeg` is on your PATH.
+
+For full YouTube support, install Node.js 22 or newer and make sure `node --version` works in your terminal. This project configures yt-dlp to use Node.js when resolving YouTube streams that involve JavaScript challenges. You can start the bot and use Discord commands without Node.js, but some YouTube streams may be unavailable. [yt-dlp runtime requirements](https://github.com/yt-dlp/yt-dlp/wiki/EJS#node)
 
 From the folder containing `discordbot.py`, install the Python dependencies:
 
