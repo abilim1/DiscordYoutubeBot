@@ -11,6 +11,7 @@ from time import perf_counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from collections import deque
+from threading import Condition, Thread
 
 import discord
 from discord.ext import commands
@@ -161,19 +162,34 @@ class RetryableStreamOpenError(Exception):
 
 
 class MusicSource(discord.FFmpegOpusAudio):
-    def __init__(self, url, *, codec=None, before_options, input_stream=None):
+    # Discord consumes one Opus packet per 20 ms of voice playback.
+    BUFFER_PACKETS = 400
+    START_PACKETS = 50
+    REFILL_PACKETS = 25
+
+    def __init__(self, url, *, before_options, input_stream=None):
         self.input_stream = input_stream
-        self.first_packet = None
-        super().__init__(url, codec=codec, before_options=before_options,
-                         options="-vn -page_duration 20000 -flush_packets 1")
+        self._packets = deque()
+        self._condition = Condition()
+        self._reader = None
+        self._closed = False
+        self._eof = False
+        self._played_packets = 0
+        self._silence_packets = 0
+        self._total_silence_packets = 0
+        # Stream copy preserves the input packet duration. Discord reads 20 ms at a time.
+        super().__init__(url, before_options=before_options,
+                         options="-vn -frame_duration 20 -page_duration 20000 -flush_packets 1")
 
     def _spawn_process(self, args, **kwargs):
         if self.input_stream is not None:
             kwargs["stdin"] = self.input_stream
         return super()._spawn_process(args, **kwargs)
 
-    def prime(self):
-        # Ogg headers describe the stream. Save the first actual frame for Discord.
+    def prime(self, request_id, path):
+        self._request_id = request_id
+        self._path = path
+        # Preserve the startup error and retry behavior before starting the reader.
         packet = super().read()
         while packet.startswith((b"OpusHead", b"OpusTags")):
             packet = super().read()
@@ -185,16 +201,76 @@ class MusicSource(discord.FFmpegOpusAudio):
             if sys.platform.startswith("linux") and status == 8:
                 raise RetryableStreamOpenError("FFmpeg ended before the first audio frame (exit code 8).")
             raise RuntimeError(f"FFmpeg ended before the first audio frame (exit code {status}).")
-        self.first_packet = packet
+        first_frame_at = perf_counter()
+        with self._condition:
+            self._packets.append(packet)
+            self._reader = Thread(target=self._fill_buffer, name=f"music-buffer-{request_id}", daemon=True)
+            self._reader.start()
+            self._condition.wait_for(lambda: len(self._packets) >= self.START_PACKETS or self._eof,
+                                     timeout=0.25)
+        return first_frame_at
+
+    def _fill_buffer(self):
+        try:
+            while True:
+                with self._condition:
+                    self._condition.wait_for(lambda: self._closed or len(self._packets) < self.BUFFER_PACKETS)
+                    if self._closed:
+                        return
+                packet = super().read()
+                if not packet:
+                    return
+                with self._condition:
+                    self._packets.append(packet)
+                    if len(self._packets) == self.START_PACKETS:
+                        self._condition.notify_all()
+        except Exception as error:
+            self._current_error = error
+        finally:
+            with self._condition:
+                self._eof = True
+                self._condition.notify_all()
 
     def read(self):
-        if self.first_packet is not None:
-            packet, self.first_packet = self.first_packet, None
+        with self._condition:
+            if self._closed or (self._eof and not self._packets):
+                return b""
+            # Keep voice on its 20 ms clock while waiting. Only real audio advances the song.
+            minimum = self.REFILL_PACKETS if self._silence_packets else 1
+            if len(self._packets) < minimum and not self._eof:
+                self._silence_packets += 1
+                self._total_silence_packets += 1
+                if self._silence_packets == 10:
+                    music_log.warning("request=%s path=%s audio underrun at %.2fs", self._request_id,
+                                      self._path, self._played_packets * 0.02)
+                return discord.opus.OPUS_SILENCE
+            if self._silence_packets >= 10:
+                music_log.info("request=%s path=%s audio resumed after %.2fs of silence", self._request_id,
+                               self._path, self._silence_packets * 0.02)
+            self._silence_packets = 0
+            self._played_packets += 1
+            packet = self._packets.popleft()
+            self._condition.notify()
             return packet
-        return super().read()
 
     def interrupt_open(self):
         self._process.kill()
+
+    def cleanup(self):
+        with self._condition:
+            if self._closed:
+                return
+            self._closed = True
+            self._condition.notify_all()
+        if self._reader is not None and self._reader.is_alive():
+            # A reader can be waiting on FFmpeg, or on a full buffer during a pause.
+            self._process.kill()
+            self._reader.join()
+        if self._reader is not None:
+            music_log.info("request=%s path=%s audio summary played=%.2fs buffer_silence=%.2fs",
+                           self._request_id, self._path, self._played_packets * 0.02,
+                           self._total_silence_packets * 0.02)
+        super().cleanup()
 
 
 def stream_source(info):
@@ -205,7 +281,7 @@ def stream_source(info):
     for header, option in (("User-Agent", "-user_agent"), ("Referer", "-referer")):
         if headers.get(header):
             options.extend([option, headers[header]])
-    return MusicSource(info["url"], codec=info.get("acodec"), before_options=shlex.join(options))
+    return MusicSource(info["url"], before_options=shlex.join(options))
 
 
 def playback_error(error):
@@ -317,7 +393,7 @@ async def play(ctx, *, query: str):
 async def play_source(ctx, vc, source, request, *, path="direct", open_timeout=20):
     loop = asyncio.get_running_loop()
     opened_at = perf_counter()
-    ready = loop.run_in_executor(None, source.prime)
+    ready = loop.run_in_executor(None, source.prime, request.status.id, path)
     request.stage("FFmpeg is reading the first audio frame" if path == "direct"
                   else "yt-dlp is retrying the stream. FFmpeg is waiting for audio")
     finished = loop.create_future()
@@ -328,14 +404,12 @@ async def play_source(ctx, vc, source, request, *, path="direct", open_timeout=2
             finished.set_result(error)
 
     try:
-        try:
-            done, _ = await asyncio.wait({ready}, timeout=open_timeout)
-            if not done:
-                raise RuntimeError("Timed out waiting for the first audio frame.")
-            ready.result()
-        finally:
-            music_log.info("request=%s path=%s first-frame wait=%.3fs", request.status.id,
-                           path, perf_counter() - opened_at)
+        done, _ = await asyncio.wait({ready}, timeout=open_timeout)
+        if not done:
+            raise RuntimeError("Timed out waiting for the first audio frame.")
+        first_frame_at = ready.result()
+        music_log.info("request=%s path=%s first-frame wait=%.3fs", request.status.id,
+                       path, first_frame_at - opened_at)
         if ctx.voice_client is not vc or not vc.is_connected():
             raise RuntimeError("Voice disconnected before playback started.")
         vc.play(source, after=lambda error: loop.call_soon_threadsafe(complete, error))
@@ -442,6 +516,9 @@ async def play_track(ctx, vc, request):
         raise RuntimeError("Voice disconnected before playback started.")
     if request.title == request.url and info.get("title"):
         request.title = info["title"]
+    if info.get("extractor_key") == "Youtube":
+        music_log.info("request=%s youtube_id=%s format=%s protocol=%s", request.status.id,
+                       info.get("id"), info.get("format_id"), info.get("protocol"))
     try:
         await play_source(ctx, vc, stream_source(info), request)
     except RetryableStreamOpenError as error:
@@ -538,7 +615,7 @@ async def cookies(ctx):
 
 @bot.event
 async def on_ready():
-    print(f"✅ Bot is online as {bot.user}")
+    music_log.info("Bot is online as %s. Audio uses buffered 20 ms Opus frames.", bot.user)
 
 
 def load_discord_token():
