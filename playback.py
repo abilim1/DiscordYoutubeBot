@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from itertools import count
 import json
 import logging
-from math import isfinite
+from math import ceil, isfinite
 from pathlib import Path
 import random
 import re
@@ -244,16 +244,41 @@ def search_tracks(query):
         ]
 
 
-def resolve_stream(url, *, use_cookies=True, check_formats=False):
+class _CheckedYoutubeDL(yt_dlp.YoutubeDL):
+    """Time the test downloads yt-dlp uses to validate candidate formats."""
+
+    def __init__(self, opts):
+        super().__init__(opts)
+        self.probe_count = 0
+        self.probe_seconds = 0.0
+
+    def dl(self, name, info, subtitle=False, test=False):
+        if not test:
+            return super().dl(name, info, subtitle=subtitle, test=False)
+        self.probe_count += 1
+        started = perf_counter()
+        try:
+            return super().dl(name, info, subtitle=subtitle, test=True)
+        finally:
+            self.probe_seconds += perf_counter() - started
+
+
+def resolve_stream(url, *, use_cookies=True, check_formats=False, request_id=None):
     opts = ytdlp_opts()
     if check_formats:
         # yt-dlp's True probes every format. 'selected' checks candidates until a usable one is found.
         opts.update(check_formats="selected", socket_timeout=15, retries=1, fragment_retries=1,
                     external_downloader={"m3u8": "native"})
-    with yt_dlp.YoutubeDL(opts) as ydl:
+    downloader = _CheckedYoutubeDL if check_formats else yt_dlp.YoutubeDL
+    with downloader(opts) as ydl:
         if use_cookies and COOKIE_FILE.is_file():
             ydl.cookiejar.load(str(COOKIE_FILE))
-        info = ydl.extract_info(url, download=False)
+        try:
+            info = ydl.extract_info(url, download=False)
+        finally:
+            if check_formats and request_id is not None:
+                music_log.info("request=%s format_validation probes=%d probe_wall=%.3fs",
+                               request_id, ydl.probe_count, ydl.probe_seconds)
         if info and "entries" in info:
             info = next((entry for entry in info["entries"] if entry), None)
         if not info or not (info.get("url") or "").startswith(("https://", "http://")):
@@ -533,8 +558,18 @@ def uses_seek_relay(info):
 
 async def play_resolved(ctx, vc, request, stream):
     """Open the selected transport without looking up the watch page again."""
-    request.processing(messages.BUFFERING_AUDIO)
     info = stream.info
+    # The same absolute deadline applies to FFmpeg, the range relay, and the yt-dlp pipe.
+    # yt-dlp compares it to whole epoch seconds when opening the media.
+    available_at = info.get("available_at")
+    if available_at is not None:
+        remaining = ceil(available_at) - time()
+        if remaining > 0:
+            request.processing(messages.WAITING_FOR_STREAM)
+            music_log.info("request=%s path=%s availability_wait=%.3fs", request.status.id, stream.path, remaining)
+            await asyncio.sleep(remaining)
+            require_voice(ctx, vc)
+    request.processing(messages.BUFFERING_AUDIO)
     start_at = request.start_at
     if stream.path == "direct":
         await play_source(ctx, vc, stream_source(info, start_at), request, stream)
@@ -617,7 +652,7 @@ async def lookup_stream(request, *, use_cookies=True, check_formats=False):
     started = perf_counter()
     try:
         info = await asyncio.to_thread(resolve_stream, request.url, use_cookies=use_cookies,
-                                       check_formats=check_formats)
+                                       check_formats=check_formats, request_id=request.status.id)
     finally:
         music_log.info("request=%s YouTube lookup=%.3fs format_check=%s", request.status.id,
                        perf_counter() - started, "selected" if check_formats else "default")
@@ -641,7 +676,11 @@ async def lookup_stream(request, *, use_cookies=True, check_formats=False):
               "acodec", "vcodec", "http_headers", "downloader_options", "cookies", "is_live",
               "is_from_start", "fragments", "fragment_base_url", "hls_aes", "extra_param_to_segment_url",
               "extra_param_to_key_url", "manifest_url")
-    return ResolvedStream({key: info[key] for key in fields if key in info}, path, use_cookies)
+    selected = {key: info[key] for key in fields if key in info}
+    available_at = info.get("available_at")
+    if isinstance(available_at, (int, float)) and isfinite(available_at):
+        selected["available_at"] = available_at
+    return ResolvedStream(selected, path, use_cookies)
 
 
 async def play_track(ctx, vc, request, *, seeking=False, replaying=False):

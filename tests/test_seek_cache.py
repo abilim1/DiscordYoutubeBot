@@ -44,7 +44,7 @@ class SeekCacheTests(unittest.IsolatedAsyncioTestCase):
                 None,
             ]
             await self.seek()
-        resolve.assert_called_once_with(self.request.url, use_cookies=True, check_formats=True)
+        resolve.assert_called_once_with(self.request.url, use_cookies=True, check_formats=True, request_id=1)
         attempts = [call.args[-1] for call in play.await_args_list]
         self.assertEqual(
             [(stream.info["url"], stream.path) for stream in attempts],
@@ -59,7 +59,7 @@ class SeekCacheTests(unittest.IsolatedAsyncioTestCase):
             patch.object(playback, "play_resolved") as play,
         ):
             await self.seek()
-        resolve.assert_called_once_with(self.request.url, use_cookies=False, check_formats=True)
+        resolve.assert_called_once_with(self.request.url, use_cookies=False, check_formats=True, request_id=1)
         play.assert_awaited_once()
         stream = play.await_args.args[-1]
         self.assertEqual(stream.info["url"], self.info["url"])
