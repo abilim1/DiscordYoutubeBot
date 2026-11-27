@@ -8,7 +8,7 @@ Each Discord server has its own queue. Selecting a song or starting playback upd
 
 The bot stays in voice for 60 seconds after the last human leaves. If someone returns during that minute, playback and the queue continue as before. If the channel stays empty of people, the bot stops playback, clears that server's queue, and disconnects. Other bots can stay in the channel without extending the timer.
 
-The playback message shows the current position and total duration and updates every five seconds while the track plays. Use `!seek 12:34` to jump within the current track, or `!play <song name or URL> --from 1:02:30` to queue a track at a specific position. If playback is interrupted, the message includes a command to continue from the last tracked position. Live streams display `LIVE` and do not support seeking.
+The status panel shows the current processing step while a track loads. When audio reaches the Discord voice player, `Now Playing` shows the startup time in seconds. Waiting in the queue and the three-second repeat delay are excluded. The playback position updates every five seconds. Use `!seek 12:34` to jump within the current track, or `!play <song name or URL> --from 1:02:30` to queue a track at a specific position. If playback is interrupted, the message includes a command to continue from the last tracked position. Live streams display `LIVE` and do not support seeking.
 
 ## Set up a music text channel
 
@@ -20,7 +20,7 @@ Run `!musicchannel off` in the designated channel to disable cleanup, or run `!m
 
 ## Editing the bot
 
-Edit `messages.py` to change Discord replies. `STATUS_LABELS` controls wording such as “Playing” and “Finished”. `status_message()` formats the timestamp and recovery command. `HELP_DESCRIPTIONS` and `HELP_BOTTOM_ORDER` control the help menu. Restart the bot to load your edits.
+Edit `messages.py` to change Discord replies. `STATUS_LABELS` controls wording such as "Now Playing" and "Finished". `status_message()` formats the title, processing time, playback position, and recovery command. `HELP_DESCRIPTIONS` and `HELP_BOTTOM_ORDER` control the help menu. Restart the bot to load your edits.
 
 `discordbot.py` starts the bot and handles commands. `playback.py` manages queues, playback controls, buffering, and stream selection. `seek_stream.py` serves seekable byte ranges to FFmpeg. `replay_cache.py` stores and reads audio for local replay. `status_panel.py` maintains the editable status message and `music_cleanup.py` manages cleanup in the designated channel. Keep the Python modules together when deploying.
 

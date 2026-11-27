@@ -3,6 +3,8 @@
 from enum import Enum, auto
 from math import ceil
 
+from discord.utils import escape_markdown
+
 
 # Commands and help
 PLAY_USAGE = "<song name or URL> [--from timestamp]"
@@ -32,6 +34,11 @@ JOIN_VOICE_FIRST = "Join a voice channel first."
 VOICE_CONNECT_FAILED = "Could not join voice."
 NO_TRACK_PLAYING = "No track playing."
 TRACK_LOADING = "Track is loading."
+CONNECTING_VOICE = "Connecting to voice"
+FINDING_STREAM = "Looking up the audio stream"
+BUFFERING_AUDIO = "Buffering audio"
+REFRESHING_STREAM = "Refreshing the audio stream"
+OPENING_REPLAY = "Opening cached audio"
 STOPPED = "Stopped."
 QUEUE_EMPTY = "Queue is empty."
 UP_NEXT = "Up next"
@@ -107,7 +114,7 @@ def shuffle_setting(enabled: bool) -> str:
 
 
 def queue_settings(repeat: bool, shuffle: bool) -> str:
-    return f"{repeat_setting(repeat)} · {shuffle_setting(shuffle)}"
+    return f"*{repeat_setting(repeat)} · {shuffle_setting(shuffle)}*"
 
 
 def queue_title(title: str) -> str:
@@ -137,9 +144,9 @@ class PlaybackState(Enum):
 
 STATUS_LABELS = {
     PlaybackState.QUEUED: "Queued",
-    PlaybackState.LOADING: "Loading",
+    PlaybackState.LOADING: "Processing",
     PlaybackState.SEEKING: "Seeking",
-    PlaybackState.PLAYING: "Playing",
+    PlaybackState.PLAYING: "Now Playing",
     PlaybackState.PAUSED: "Paused",
     PlaybackState.REPLAYING: "Replaying in 3s",
     PlaybackState.FINISHED: "Finished",
@@ -149,26 +156,22 @@ STATUS_LABELS = {
 }
 
 
-def queue_heading(state: PlaybackState, title: str) -> str:
-    return f'{STATUS_LABELS[state]} "{queue_title(title)}"'
-
-
 def queued_message(title: str) -> str:
     return f'{STATUS_LABELS[PlaybackState.QUEUED]} "{title[:1850]}"'
 
 
-def loading_message(title: str, url: str) -> str:
-    label = STATUS_LABELS[PlaybackState.LOADING]
-    return f'{label} "{title[:1850]}"' if title != url else label
-
-
 def status_message(state: PlaybackState, title: str, url: str, position: float,
                    duration: float | None, is_live: bool, detail: str | None = None,
-                   *, repeat: bool | None = None) -> str:
-    label = STATUS_LABELS[state]
+                   *, repeat: bool | None = None, processing_stage: str | None = None,
+                   processed_seconds: float | None = None) -> str:
+    heading = STATUS_LABELS[state]
+    if state in (PlaybackState.LOADING, PlaybackState.SEEKING) and processing_stage:
+        heading += f" - {processing_stage}"
+    elif state in (PlaybackState.PLAYING, PlaybackState.PAUSED) and processed_seconds is not None:
+        heading += f" - Processed in {processed_seconds:.2f} secs"
     lines = []
     if state in (PlaybackState.PLAYING, PlaybackState.PAUSED, PlaybackState.SEEKING,
-                 PlaybackState.FINISHED, PlaybackState.INTERRUPTED):
+                 PlaybackState.REPLAYING, PlaybackState.FINISHED, PlaybackState.INTERRUPTED):
         if state is PlaybackState.FINISHED and duration is not None:
             position = duration
         lines.append(playback_progress(position, duration, is_live))
@@ -185,7 +188,8 @@ def status_message(state: PlaybackState, title: str, url: str, position: float,
         lines.append(command)
 
     suffix = "".join(f"\n{line}" for line in lines)
-    display_title = " ".join(title.split()) if title != url else ""
-    display_title = display_title[:max(0, 2000 - len(label) - len(suffix) - 3)]
-    heading = f'{label} "{display_title}"' if display_title else label
+    display_title = escape_markdown(queue_title(title), ignore_links=False)
+    title_line = f'\n**"{display_title}"**'
+    if display_title and len(heading) + len(title_line) + len(suffix) <= 2000:
+        heading += title_line
     return (heading + suffix)[:2000]

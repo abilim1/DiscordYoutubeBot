@@ -75,6 +75,7 @@ class DashboardFlowTests(unittest.IsolatedAsyncioTestCase):
             await request.show(playback.PlaybackState.LOADING)
             request.source = SimpleNamespace(played_seconds=12)
             request.duration = 100
+            request.processed_seconds = 3.34
             await request.show(playback.PlaybackState.PLAYING)
             self.started.set()
             await self.end.wait()
@@ -120,7 +121,7 @@ class DashboardFlowTests(unittest.IsolatedAsyncioTestCase):
                 selecting.cancel()
                 await asyncio.gather(selecting, return_exceptions=True)
         await asyncio.wait_for(self.started.wait(), timeout=2)
-        self.assertIn('Playing "Radio"', panel.content)
+        self.assertIn('Now Playing - Processed in 3.34 secs\n**"Radio"**', panel.content)
         self.assertIn("0:12 / 1:40", panel.content)
         answer.delete.assert_awaited_once()
         search.delete.assert_awaited_once()
@@ -154,7 +155,7 @@ class DashboardFlowTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(self.started.wait(), timeout=2)
         await discordbot.queue.callback(await self.command("!status"))
         panel = next(msg for msg in self.channel.messages.values() if msg.author.bot)
-        self.assertIn('Playing "https://example.org/next"', panel.content)
+        self.assertIn('Now Playing - Processed in 3.34 secs\n**"https://example.org/next"**', panel.content)
         self.assertIn("!play https://example.org/first --from 0:12", panel.content)
 
     async def test_interrupted_track_recovery_is_kept_after_manual_status(self):

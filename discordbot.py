@@ -251,19 +251,21 @@ def status_pages(guild_id):
         position = current.position
         if state is messages.PlaybackState.SEEKING:
             position = current.next_seek if current.next_seek is not None else current.start_at
-        listing.add_line(messages.queue_heading(state, current.title))
-        listing.add_line(messages.playback_progress(position, current.duration, current.is_live))
+        add_status_text(listing, messages.status_message(
+            state, current.title, current.url, position, current.duration, current.is_live,
+            processing_stage=current.processing_stage, processed_seconds=current.processed_seconds,
+        ))
     else:
         result = last_results.get(guild_id, messages.NO_TRACK_PLAYING)
         add_status_text(listing, result)
     listing.add_line(messages.queue_settings(bool(active and current.repeat_enabled), playback.shuffle_enabled(guild_id)))
-    listing.add_line()
     if queued:
+        listing.add_line()
         listing.add_line(messages.UP_NEXT)
         for number, item in enumerate(queued, 1):
             listing.add_line(messages.numbered_entry(number, messages.queue_title(item.title)))
     else:
-        listing.add_line(messages.QUEUE_EMPTY)
+        listing.add_line(f"*{messages.QUEUE_EMPTY}*")
     interrupted = last_interruptions.get(guild_id)
     if interrupted and interrupted[1] != result:
         listing.add_line()

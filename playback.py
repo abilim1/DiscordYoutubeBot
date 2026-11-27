@@ -86,6 +86,10 @@ class TrackRequest:
     status_error: str | None = field(default=None, init=False)
     repeat_enabled: bool = field(default=False, init=False)
     playback_state: PlaybackState = field(default=PlaybackState.LOADING, init=False)
+    processing_stage: str = field(default=messages.FINDING_STREAM, init=False)
+    processing_started_at: float = field(init=False)
+    processed_seconds: float | None = field(default=None, init=False)
+    _stage_task: asyncio.Task | None = field(default=None, init=False, repr=False)
     replay_cache: ReplayCache | None = field(default=None, init=False, repr=False)
     capture_replay: bool = field(default=False, init=False, repr=False)
     replay_wakeup: asyncio.Event | None = field(default=None, init=False, repr=False)
@@ -100,6 +104,7 @@ class TrackRequest:
 
     def __post_init__(self):
         self.checkpoint = self.start_at
+        self.processing_started_at = self.selected_at
         self._last_content = getattr(self.status, "content", None)
 
     @property
@@ -145,9 +150,6 @@ class TrackRequest:
         async with self._edit_lock:
             if self._terminal:
                 return
-            position = self.position
-            if state == PlaybackState.SEEKING:
-                position = self.next_seek if self.next_seek is not None else self.start_at
             if state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
                 if self.source is None and not self.in_replay_gap:
                     return
@@ -155,13 +157,33 @@ class TrackRequest:
             self.playback_state = state
             self._terminal = state in (PlaybackState.FINISHED, PlaybackState.SKIPPED, PlaybackState.STOPPED,
                                        PlaybackState.INTERRUPTED)
-            repeat = self.repeat_enabled if not self._terminal and (self.repeat_enabled or show_repeat) else None
-            if state is PlaybackState.QUEUED:
-                content = messages.queued_message(self.title)
-            else:
-                content = messages.status_message(state, self.title, self.url, position,
-                                                  self.duration, self.is_live, detail, repeat=repeat)
-            await self._edit(content)
+            await self._edit(self._status_content(state, detail, show_repeat))
+
+    def _status_content(self, state, detail=None, show_repeat=False):
+        if state is PlaybackState.QUEUED:
+            return messages.queued_message(self.title)
+        position = self.position
+        if state is PlaybackState.SEEKING:
+            position = self.next_seek if self.next_seek is not None else self.start_at
+        repeat = self.repeat_enabled if not self._terminal and (self.repeat_enabled or show_repeat) else None
+        return messages.status_message(state, self.title, self.url, position, self.duration, self.is_live,
+                                       detail, repeat=repeat, processing_stage=self.processing_stage,
+                                       processed_seconds=self.processed_seconds)
+
+    def processing(self, stage):
+        self.processing_stage = stage
+        # Resolve and buffer the audio while Discord edits the status message.
+        if self._stage_task is None or self._stage_task.done():
+            self._stage_task = asyncio.create_task(self._publish_processing())
+
+    async def _publish_processing(self):
+        async with self._edit_lock:
+            while (not self._terminal and self.processed_seconds is None
+                   and self.playback_state in (PlaybackState.LOADING, PlaybackState.SEEKING)):
+                stage = self.processing_stage
+                await self._edit(self._status_content(self.playback_state))
+                if stage == self.processing_stage:
+                    break
 
     async def _edit(self, content):
         content = content[:2000]
@@ -431,6 +453,8 @@ async def play_source(ctx, vc, source, request, stream, *, open_timeout=20):
         source.hold_audio = request.paused
         vc.play(source, after=lambda error: loop.call_soon_threadsafe(complete, error))
         handed_to_voice = True
+        playing_at = perf_counter()
+        request.processed_seconds = playing_at - request.processing_started_at
         request.source = source
         if stream is not None and not request.is_live:
             request.resolved_stream = stream
@@ -438,7 +462,6 @@ async def play_source(ctx, vc, source, request, stream, *, open_timeout=20):
         request.checkpoint = request.start_at
         if request.paused:
             vc.pause()
-        playing_at = perf_counter()
         if request.seek_requested_at is None and (request.capture_replay or stream is None):
             music_log.info("request=%s path=%s replay started", request.status.id, path)
         elif request.seek_requested_at is None:
@@ -509,6 +532,7 @@ def uses_seek_relay(info):
 
 async def play_resolved(ctx, vc, request, stream):
     """Open the selected transport without looking up the watch page again."""
+    request.processing(messages.BUFFERING_AUDIO)
     info = stream.info
     start_at = request.start_at
     if stream.path == "direct":
@@ -588,6 +612,7 @@ def require_voice(ctx, vc):
 
 
 async def lookup_stream(request, *, use_cookies=True, check_formats=False):
+    request.processing(messages.REFRESHING_STREAM if check_formats else messages.FINDING_STREAM)
     started = perf_counter()
     try:
         info = await asyncio.to_thread(resolve_stream, request.url, use_cookies=use_cookies,
@@ -618,8 +643,13 @@ async def lookup_stream(request, *, use_cookies=True, check_formats=False):
 
 
 async def play_track(ctx, vc, request, *, seeking=False, replaying=False):
-    await request.show(PlaybackState.SEEKING if seeking else PlaybackState.LOADING)
+    request.playback_state = PlaybackState.SEEKING if seeking else PlaybackState.LOADING
+    request.processed_seconds = None
+    if seeking or replaying:
+        request.processing_started_at = (request.seek_requested_at if seeking and request.seek_requested_at is not None
+                                         else perf_counter())
     if request.replay_cache is not None and request.replay_cache.complete:
+        request.processing(messages.OPENING_REPLAY)
         validate_start(request)
         require_voice(ctx, vc)
         try:
@@ -767,8 +797,8 @@ async def enqueue(ctx, request):
             return await request.fail(messages.JOIN_VOICE_FIRST)
         channel = ctx.author.voice.channel
         vc = ctx.voice_client
-        if request.status_callback is not None and guild_id not in players:
-            await request.show(PlaybackState.LOADING)
+        if request.status_callback is not None and guild_id not in players and (not vc or vc.channel != channel):
+            request.processing(messages.CONNECTING_VOICE)
         try:
             if not vc:
                 vc = await channel.connect()
@@ -841,6 +871,8 @@ async def play_queue(ctx, vc):
     try:
         while queue and vc.is_connected():
             request = queue.popleft()
+            if request.playback_state is PlaybackState.QUEUED:
+                request.processing_started_at = perf_counter()
             request.was_current = True
             current_tracks[guild_id] = request
             seeking = False
