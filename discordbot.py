@@ -1,6 +1,7 @@
 import asyncio
 import json
 import re
+from contextlib import closing
 from itertools import chain
 from pathlib import Path
 from time import perf_counter
@@ -158,8 +159,9 @@ async def play(ctx, *, query: str = ""):
     url, title = track
     remember_channel(ctx)
 
-    async def on_status(request, content):
+    async def on_status(request, detail):
         if request.status_error and not request.was_current:
+            content = request.status_content()
             designated = cleanup.channel_for(ctx.guild.id)
             if playback.current_tracks.get(ctx.guild.id) is None:
                 last_results[ctx.guild.id] = content
@@ -167,21 +169,21 @@ async def play(ctx, *, query: str = ""):
                 await ctx.send(content)
         elif (not request.was_current and request.playback_state is messages.PlaybackState.LOADING and
               ctx.guild.id not in playback.current_tracks):
-            last_results[ctx.guild.id] = content
+            last_results[ctx.guild.id] = request.status_content()
         elif playback.current_tracks.get(ctx.guild.id) is request:
-            if request.playback_state is messages.PlaybackState.INTERRUPTED:
-                last_interruptions[ctx.guild.id] = (request.url, content)
-            elif (request.playback_state is messages.PlaybackState.PLAYING and
-                  last_interruptions.get(ctx.guild.id, (None,))[0] == request.url):
-                last_interruptions.pop(ctx.guild.id)
-            if request.status_error or request.playback_state in TERMINAL_STATES:
+            if request.terminal:
+                content = request.status_content(detail)
                 last_results[ctx.guild.id] = content
+                if request.playback_state is messages.PlaybackState.INTERRUPTED:
+                    last_interruptions[ctx.guild.id] = (request.url, content)
             else:
+                if (request.playback_state is messages.PlaybackState.PLAYING and
+                        last_interruptions.get(ctx.guild.id, (None,))[0] == request.url):
+                    last_interruptions.pop(ctx.guild.id)
                 last_results.pop(ctx.guild.id, None)
         await refresh_status(ctx.guild)
 
-    request = playback.TrackRequest(url, title, ctx.message, processing_started_at, start_at=start_at,
-                                    status_callback=on_status)
+    request = playback.TrackRequest(url, title, processing_started_at, start_at=start_at, status_callback=on_status)
     await playback.enqueue(ctx, request)
 
 
@@ -234,25 +236,14 @@ async def shuffle(ctx):
     await refresh_status(ctx.guild)
 
 
-TERMINAL_STATES = {messages.PlaybackState.FINISHED, messages.PlaybackState.SKIPPED,
-                   messages.PlaybackState.INTERRUPTED, messages.PlaybackState.STOPPED}
-
-
 def status_pages(guild_id):
     current = playback.current_tracks.get(guild_id)
     queued = playback.queues.get(guild_id, ())
     listing = commands.Paginator(prefix=None, suffix=None)
-    active = current is not None and not current.status_error and current.playback_state not in TERMINAL_STATES
+    active = current is not None and not current.terminal
     result = None
     if active:
-        state = current.playback_state
-        position = current.position
-        if state is messages.PlaybackState.SEEKING:
-            position = current.next_seek if current.next_seek is not None else current.start_at
-        add_status_text(listing, messages.status_message(
-            state, current.title, current.url, position, current.duration, current.is_live,
-            processing_stage=current.processing_stage, processed_seconds=current.processed_seconds,
-        ))
+        add_status_text(listing, current.status_content())
     else:
         result = last_results.get(guild_id, messages.NO_TRACK_PLAYING)
         add_status_text(listing, result)
@@ -396,4 +387,5 @@ def load_discord_token():
 
 
 if __name__ == "__main__":
-    bot.run(load_discord_token(), log_handler=None)
+    with closing(cleanup):
+        bot.run(load_discord_token(), log_handler=None)

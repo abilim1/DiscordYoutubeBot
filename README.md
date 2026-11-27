@@ -24,8 +24,6 @@ Edit `messages.py` to change Discord replies. `STATUS_LABELS` controls wording s
 
 `discordbot.py` starts the bot and handles commands. `playback.py` manages queues, playback controls, buffering, and stream selection. `seek_stream.py` serves seekable byte ranges to FFmpeg. `replay_cache.py` stores and reads audio for local replay. `status_panel.py` maintains the editable status message and `music_cleanup.py` manages cleanup in the designated channel. Keep the Python modules together when deploying.
 
-Run `python -m unittest discover -s tests -v` to check playback controls, queue order, replay caching, seek recovery, and the empty-channel timeout.
-
 ## Run your own bot
 
 The bot runs on Python 3.11 or newer. Install FFmpeg for voice playback and make sure `ffmpeg` is on your PATH.

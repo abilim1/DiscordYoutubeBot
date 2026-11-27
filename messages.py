@@ -46,7 +46,6 @@ UP_NEXT = "Up next"
 NO_RESULTS = "No results found."
 SELECTION_EXPIRED = "Selection expired."
 SEARCH_FAILED = "Search failed."
-AUDIO_LOAD_FAILED = "Could not load audio."
 LIVE_SEEK_UNAVAILABLE = "Seeking is unavailable for live streams."
 LIVE_REPEAT_UNAVAILABLE = "Repeat unavailable for live streams."
 PREVIOUS_PAGE = "Previous"
@@ -157,13 +156,9 @@ STATUS_LABELS = {
 }
 
 
-def queued_message(title: str) -> str:
-    return f'{STATUS_LABELS[PlaybackState.QUEUED]} "{title[:1850]}"'
-
-
 def status_message(state: PlaybackState, title: str, url: str, position: float,
                    duration: float | None, is_live: bool, detail: str | None = None,
-                   *, repeat: bool | None = None, processing_stage: str | None = None,
+                   *, processing_stage: str | None = None,
                    processed_seconds: float | None = None) -> str:
     heading = STATUS_LABELS[state]
     if state in (PlaybackState.LOADING, PlaybackState.SEEKING) and processing_stage:
@@ -176,8 +171,6 @@ def status_message(state: PlaybackState, title: str, url: str, position: float,
         if state is PlaybackState.FINISHED and duration is not None:
             position = duration
         lines.append(playback_progress(position, duration, is_live))
-    if repeat is not None:
-        lines.append(repeat_setting(repeat))
     if detail:
         lines.append(detail)
     if state is PlaybackState.INTERRUPTED:

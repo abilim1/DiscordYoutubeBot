@@ -67,12 +67,9 @@ class ResolvedStream:
 class TrackRequest:
     url: str
     title: str
-    status: discord.Message
     processing_started_at: float
     start_at: int = 0
-    status_callback: Callable[["TrackRequest", str], Awaitable[None]] | None = field(
-        default=None, kw_only=True, repr=False
-    )
+    status_callback: Callable[["TrackRequest", str | None], Awaitable[None]] = field(kw_only=True, repr=False)
     queue_order: int = field(default=0, init=False)
     checkpoint: int = field(init=False)
     duration: float | None = field(default=None, init=False)
@@ -94,12 +91,15 @@ class TrackRequest:
     next_seek: int | None = field(default=None, init=False)
     resolved_stream: ResolvedStream | None = field(default=None, init=False, repr=False)
     _edit_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
-    _last_content: str | None = field(default=None, init=False, repr=False)
-    _terminal: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self):
         self.checkpoint = self.start_at
-        self._last_content = getattr(self.status, "content", None)
+
+    @property
+    def terminal(self):
+        return self.status_error is not None or self.playback_state in (
+            PlaybackState.FINISHED, PlaybackState.SKIPPED, PlaybackState.STOPPED, PlaybackState.INTERRUPTED,
+        )
 
     @property
     def in_replay_gap(self):
@@ -135,33 +135,29 @@ class TrackRequest:
 
     async def fail(self, content):
         async with self._edit_lock:
-            if not self._terminal:
+            if not self.terminal:
                 self.status_error = content
-                self._terminal = True
-                await self._edit(content)
+                await self._notify_status()
 
-    async def show(self, state: PlaybackState, *, detail=None, show_repeat=False):
+    async def show(self, state: PlaybackState, *, detail=None):
         async with self._edit_lock:
-            if self._terminal:
+            if self.terminal:
                 return
             if state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
                 if self.source is None and not self.in_replay_gap:
                     return
                 state = PlaybackState.PAUSED if self.paused else PlaybackState.PLAYING
             self.playback_state = state
-            self._terminal = state in (PlaybackState.FINISHED, PlaybackState.SKIPPED, PlaybackState.STOPPED,
-                                       PlaybackState.INTERRUPTED)
-            await self._edit(self._status_content(state, detail, show_repeat))
+            await self._notify_status(detail)
 
-    def _status_content(self, state, detail=None, show_repeat=False):
-        if state is PlaybackState.QUEUED:
-            return messages.queued_message(self.title)
+    def status_content(self, detail=None):
+        if self.status_error is not None:
+            return self.status_error[:2000]
         position = self.position
-        if state is PlaybackState.SEEKING:
+        if self.playback_state is PlaybackState.SEEKING:
             position = self.next_seek if self.next_seek is not None else self.start_at
-        repeat = self.repeat_enabled if not self._terminal and (self.repeat_enabled or show_repeat) else None
-        return messages.status_message(state, self.title, self.url, position, self.duration, self.is_live,
-                                       detail, repeat=repeat, processing_stage=self.processing_stage,
+        return messages.status_message(self.playback_state, self.title, self.url, position, self.duration,
+                                       self.is_live, detail, processing_stage=self.processing_stage,
                                        processed_seconds=self.processed_seconds)
 
     def processing(self, stage):
@@ -172,24 +168,18 @@ class TrackRequest:
 
     async def _publish_processing(self):
         async with self._edit_lock:
-            while (not self._terminal and self.processed_seconds is None
+            while (not self.terminal and self.processed_seconds is None
                    and self.playback_state in (PlaybackState.LOADING, PlaybackState.SEEKING)):
                 stage = self.processing_stage
-                await self._edit(self._status_content(self.playback_state))
+                await self._notify_status()
                 if stage == self.processing_stage:
                     break
 
-    async def _edit(self, content):
-        content = content[:2000]
+    async def _notify_status(self, detail=None):
         try:
-            if self.status_callback is not None:
-                # The shared panel also reflects other tracks; it handles its own edit deduplication.
-                await self.status_callback(self, content)
-            elif content != self._last_content:
-                await self.status.edit(content=content, allowed_mentions=discord.AllowedMentions.none())
+            await self.status_callback(self, detail)
         except (discord.HTTPException, ClientError, OSError):
-            return
-        self._last_content = content
+            pass
 
 
 def get_queue(guild_id):
@@ -198,13 +188,11 @@ def get_queue(guild_id):
     return queues[guild_id]
 
 
-def is_cookie_error(err):
-    text = str(err).lower()
-    return (
-        "not a bot" in text
-        or "cookies are no longer valid" in text
-        or "sign in" in text
-    )
+def playback_error(error, default=None):
+    text = str(error).lower()
+    if "not a bot" in text or "cookies are no longer valid" in text or "sign in" in text:
+        return messages.REFRESH_COOKIES
+    return default
 
 
 def ytdlp_opts():
@@ -384,12 +372,6 @@ def stream_source(info, start_at=0):
     return MusicSource(info["url"], before_options=shlex.join(options))
 
 
-def playback_error(error, default=messages.AUDIO_LOAD_FAILED):
-    if is_cookie_error(error):
-        return messages.REFRESH_COOKIES
-    return default
-
-
 async def play_source(ctx, vc, source, request, stream, *, open_timeout=20):
     if stream is not None and request.capture_replay and request.repeat_enabled and not request.is_live:
         # Each startup fallback gets its own recording. A disk/size failure disables
@@ -426,7 +408,6 @@ async def play_source(ctx, vc, source, request, stream, *, open_timeout=20):
         if stream is not None and not request.is_live:
             request.resolved_stream = stream
         request.has_started = True
-        request.checkpoint = request.start_at
         if request.paused:
             vc.pause()
         next_edit = loop.time() + PROGRESS_INTERVAL
@@ -718,7 +699,7 @@ async def enqueue(ctx, request):
             return await request.fail(messages.JOIN_VOICE_FIRST)
         channel = ctx.author.voice.channel
         vc = ctx.voice_client
-        if request.status_callback is not None and guild_id not in players and (not vc or vc.channel != channel):
+        if guild_id not in players and (not vc or vc.channel != channel):
             request.processing(messages.CONNECTING_VOICE)
         try:
             if not vc:
@@ -822,7 +803,7 @@ async def play_queue(ctx, vc):
             except PlaybackInputError as error:
                 await request.fail(str(error))
             except Exception as error:
-                detail = playback_error(error, default=None)
+                detail = playback_error(error)
                 await request.show(PlaybackState.INTERRUPTED, detail=detail)
             finally:
                 request.attempt = None
@@ -911,7 +892,7 @@ async def toggle_repeat(ctx):
             request.replay_wakeup.set()
             request.replay_wakeup = None
             return
-    await request.show(request.playback_state, show_repeat=True)
+    await request.show(request.playback_state)
 
 
 async def pause_current(ctx):
