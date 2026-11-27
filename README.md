@@ -4,6 +4,8 @@ Play music from YouTube in a Discord voice channel. Join voice and type `!play D
 
 Each Discord server has its own queue. Friends can add songs while one is playing, use `!queue` to see what's coming up, or use `!skip` to move to the next track. Use `!pause` and `!resume` during playback. Use `!stop` to clear the queue and disconnect the bot.
 
+The playback message shows the current position and total duration and updates every five seconds while the track plays. Use `!seek 12:34` to jump within the current track, or `!play <song name or URL> --from 1:02:30` to queue a track at a specific position. If playback is interrupted, the message includes a command to continue from the last tracked position. Live streams display `LIVE` and do not support seeking.
+
 ## Run your own bot
 
 The bot runs on Python 3.11 or newer. Install FFmpeg for voice playback and make sure `ffmpeg` is on your PATH.

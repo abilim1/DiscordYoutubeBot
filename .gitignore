@@ -2,3 +2,4 @@
 /cookies.txt
 /yt-dlp-cache/
 /cache/
+__pycache__/
