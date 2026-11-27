@@ -157,7 +157,11 @@ def resolve_stream(url):
         return info
 
 
-class RetryableStreamOpenError(Exception):
+class StreamOpenError(RuntimeError):
+    pass
+
+
+class RetryableStreamOpenError(StreamOpenError):
     pass
 
 
@@ -394,8 +398,12 @@ async def play_source(ctx, vc, source, request, *, path="direct", open_timeout=2
     loop = asyncio.get_running_loop()
     opened_at = perf_counter()
     ready = loop.run_in_executor(None, source.prime, request.status.id, path)
-    request.stage("FFmpeg is reading the first audio frame" if path == "direct"
-                  else "yt-dlp is retrying the stream. FFmpeg is waiting for audio")
+    stages = {
+        "direct": "FFmpeg is reading the first audio frame",
+        "chunked": "yt-dlp is fetching audio for FFmpeg",
+        "retry": "yt-dlp is retrying the stream. FFmpeg is waiting for audio",
+    }
+    request.stage(stages[path])
     finished = loop.create_future()
     handed_to_voice = False
 
@@ -406,8 +414,13 @@ async def play_source(ctx, vc, source, request, *, path="direct", open_timeout=2
     try:
         done, _ = await asyncio.wait({ready}, timeout=open_timeout)
         if not done:
-            raise RuntimeError("Timed out waiting for the first audio frame.")
-        first_frame_at = ready.result()
+            raise StreamOpenError("Timed out waiting for the first audio frame.")
+        try:
+            first_frame_at = ready.result()
+        except RetryableStreamOpenError:
+            raise
+        except Exception as error:
+            raise StreamOpenError(str(error)) from error
         music_log.info("request=%s path=%s first-frame wait=%.3fs", request.status.id,
                        path, first_frame_at - opened_at)
         if ctx.voice_client is not vc or not vc.is_connected():
@@ -443,11 +456,11 @@ def retry_error(diagnostics, status, request_id):
     music_log.warning("request=%s yt-dlp exit=%s detail=%s", request_id, status, last[:500])
     details = ("\n".join(errors[-1:] or lines[-3:])).lower().encode()
     if b"403" in details or b"forbidden" in details:
-        return "YouTube also denied yt-dlp's media request (HTTP 403)."
+        return "YouTube denied yt-dlp's media request (HTTP 403)."
     if b"sign in" in details or b"not a bot" in details:
-        return "YouTube requested sign-in during the audio retry."
+        return "YouTube requested sign-in while fetching audio."
     if b"format is not available" in details or b"no video formats" in details:
-        return "yt-dlp found no downloadable audio format on the retry."
+        return "yt-dlp found no downloadable audio format."
     if b"timed out" in details or b"timeout" in details:
         return "yt-dlp timed out reading from the media server."
     if b"connection reset" in details or b"connection was closed" in details:
@@ -457,19 +470,31 @@ def retry_error(diagnostics, status, request_id):
     return f"yt-dlp could not deliver the audio stream (exit code {status}). Console reference: {request_id}."
 
 
-async def play_retry(ctx, vc, request, use_cookies):
+async def play_ytdlp(ctx, vc, request, *, use_cookies, info=None):
     with tempfile.TemporaryDirectory() as folder:
-        opts = ytdlp_opts()
         args = [sys.executable, "-m", "yt_dlp", "--ignore-config", "--quiet", "--no-progress",
-                "--no-playlist", "--check-formats", "--socket-timeout", "15", "--retries", "1",
-                "--fragment-retries", "1", "--js-runtimes", "node", "--cache-dir", opts["cachedir"],
-                "--downloader", "m3u8:native", "-f", opts["format"], "-o", "-"]
+                "--no-playlist", "--socket-timeout", "15", "--retries", "1", "--fragment-retries", "1",
+                "-o", "-"]
         if use_cookies and COOKIE_FILE.is_file():
             # yt-dlp writes back its cookie jar on exit.
             cookie_copy = Path(folder) / "cookies.txt"
             shutil.copyfile(COOKIE_FILE, cookie_copy)
             args.extend(["--cookies", str(cookie_copy)])
-        args.extend(["--", request.url])
+        if info is not None:
+            # Hand off exactly the selected signed stream, headers, and extractor's HTTP range size.
+            # Exclude alternate formats and the watch URL so the child cannot repeat the lookup.
+            fields = ("id", "title", "extractor", "extractor_key", "url", "ext", "protocol", "format_id",
+                      "acodec", "vcodec", "http_headers", "downloader_options", "cookies")
+            selected = {key: info[key] for key in fields if key in info}
+            info_file = Path(folder) / "stream.json"
+            info_file.write_text(json.dumps(selected), encoding="utf-8")
+            args.extend(["--load-info-json", str(info_file), "-f", info["format_id"]])
+            path = "chunked"
+        else:
+            opts = ytdlp_opts()
+            args.extend(["--check-formats", "--js-runtimes", "node", "--cache-dir", opts["cachedir"],
+                         "--downloader", "m3u8:native", "-f", opts["format"], "--", request.url])
+            path = "retry"
         with tempfile.TemporaryFile(dir=folder) as diagnostics, subprocess.Popen(
             args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=diagnostics, cwd=folder,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -480,10 +505,13 @@ async def play_retry(ctx, vc, request, use_cookies):
                 # FFmpeg inherited the read end. Closing our copy also propagates broken pipes.
                 producer.stdout.close()
                 try:
-                    await play_source(ctx, vc, source, request, path="retry", open_timeout=60)
+                    await play_source(ctx, vc, source, request, path=path, open_timeout=60 if info is None else 20)
                 except Exception as error:
                     if producer.poll():
-                        raise RuntimeError(retry_error(diagnostics, producer.returncode, request.status.id)) from error
+                        detail = retry_error(diagnostics, producer.returncode, request.status.id)
+                        if isinstance(error, StreamOpenError):
+                            raise StreamOpenError(detail) from error
+                        raise RuntimeError(detail) from error
                     raise
                 if producer.poll():
                     raise RuntimeError(retry_error(diagnostics, producer.returncode, request.status.id))
@@ -510,7 +538,7 @@ async def play_track(ctx, vc, request):
         if ctx.voice_client is not vc or not vc.is_connected():
             raise RuntimeError("Voice disconnected before playback started.")
         music_log.info("request=%s retry after extractor error", request.status.id)
-        await play_retry(ctx, vc, request, use_cookies=False)
+        await play_ytdlp(ctx, vc, request, use_cookies=False)
         return
     if ctx.voice_client is not vc or not vc.is_connected():
         raise RuntimeError("Voice disconnected before playback started.")
@@ -519,13 +547,23 @@ async def play_track(ctx, vc, request):
     if info.get("extractor_key") == "Youtube":
         music_log.info("request=%s youtube_id=%s format=%s protocol=%s", request.status.id,
                        info.get("id"), info.get("format_id"), info.get("protocol"))
+        chunk_size = (info.get("downloader_options") or {}).get("http_chunk_size")
+        if chunk_size and info.get("protocol") == "https" and info.get("vcodec") == "none":
+            try:
+                await play_ytdlp(ctx, vc, request, use_cookies=True, info=info)
+                return
+            except StreamOpenError as error:
+                if ctx.voice_client is not vc or not vc.is_connected():
+                    raise RuntimeError("Voice disconnected before playback started.") from error
+                music_log.warning("request=%s chunked stream failed before playback; trying direct FFmpeg",
+                                  request.status.id)
     try:
         await play_source(ctx, vc, stream_source(info), request)
     except RetryableStreamOpenError as error:
         if ctx.voice_client is not vc or not vc.is_connected():
             raise RuntimeError("Voice disconnected before playback started.")
         music_log.info("request=%s retrying direct stream with yt-dlp: %s", request.status.id, error)
-        await play_retry(ctx, vc, request, use_cookies=True)
+        await play_ytdlp(ctx, vc, request, use_cookies=True)
 
 
 async def play_queue(ctx, vc):
