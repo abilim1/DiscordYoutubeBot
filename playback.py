@@ -247,7 +247,8 @@ def search_tracks(query):
 def resolve_stream(url, *, use_cookies=True, check_formats=False):
     opts = ytdlp_opts()
     if check_formats:
-        opts.update(check_formats=True, socket_timeout=15, retries=1, fragment_retries=1,
+        # yt-dlp's True probes every format. 'selected' checks candidates until a usable one is found.
+        opts.update(check_formats="selected", socket_timeout=15, retries=1, fragment_retries=1,
                     external_downloader={"m3u8": "native"})
     with yt_dlp.YoutubeDL(opts) as ydl:
         if use_cookies and COOKIE_FILE.is_file():
@@ -618,7 +619,8 @@ async def lookup_stream(request, *, use_cookies=True, check_formats=False):
         info = await asyncio.to_thread(resolve_stream, request.url, use_cookies=use_cookies,
                                        check_formats=check_formats)
     finally:
-        music_log.info("request=%s YouTube lookup=%.3fs", request.status.id, perf_counter() - started)
+        music_log.info("request=%s YouTube lookup=%.3fs format_check=%s", request.status.id,
+                       perf_counter() - started, "selected" if check_formats else "default")
 
     request.apply_metadata(info)
     validate_start(request)
