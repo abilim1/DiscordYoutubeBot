@@ -2,4 +2,5 @@
 /cookies.txt
 /yt-dlp-cache/
 /cache/
+/music-panel.sqlite3*
 __pycache__/

@@ -2,9 +2,29 @@
 
 Play music from YouTube in a Discord voice channel. Join voice and type `!play Daft Punk One More Time` in text chat. The bot shows up to five matches. Reply with a number within 60 seconds, and it joins your channel to play your pick. If you already have a YouTube link, paste it after `!play` to skip the search.
 
-Each Discord server has its own queue. Friends can add songs while one is playing, use `!queue` to see what's coming up, or use `!skip` to move to the next track. Use `!pause` and `!resume` during playback. Use `!stop` to clear the queue and disconnect the bot.
+Each Discord server has its own queue. Selecting a song or starting playback updates an editable status message. `!queue` and `!status` show its first page with the current song, playback position, repeat and shuffle settings, and upcoming songs in playback order. Long queues have Previous and Next buttons. Use `!shuffle` to mix the upcoming songs. New requests join at random positions while shuffle is on. Turning it off restores the remaining songs to request order. Use `!skip` to advance, `!pause` and `!resume` during playback, or `!stop` to clear the queue and disconnect.
+
+`!repeat` and `!replay` toggle repeat for the current song. When it ends, the bot waits three seconds and starts again from the beginning. The first replay streams the song and saves the audio to a temporary file. Later replays use the complete local copy. Ordinary playback creates no replay file. The cache is limited to 64 MiB per active track. Larger tracks can still repeat by streaming again. Disabling repeat during a song lets that pass finish. Disabling it during the gap advances the queue immediately. Live streams do not support repeat.
+
+The bot stays in voice for 60 seconds after the last human leaves. If someone returns during that minute, playback and the queue continue as before. If the channel stays empty of people, the bot stops playback, clears that server's queue, and disconnects. Other bots can stay in the channel without extending the timer.
 
 The playback message shows the current position and total duration and updates every five seconds while the track plays. Use `!seek 12:34` to jump within the current track, or `!play <song name or URL> --from 1:02:30` to queue a track at a specific position. If playback is interrupted, the message includes a command to continue from the last tracked position. Live streams display `LIVE` and do not support seeking.
+
+## Set up a music text channel
+
+1. In the chosen text channel's permissions, allow the bot to **View Channel**, **Send Messages**, and **Manage Messages**.
+2. From an account with **Manage Channels** in that channel, send `!musicchannel on`. The bot creates or reuses its status message there. Subsequent music commands appear below it.
+3. Use `!play` as usual. Each recognized command replaces the previous tracked user command in that channel. After a search, the bot removes the search results and the accepted number. Help and error replies expire after 30 seconds or when the next command arrives. Ordinary conversation and messages from before setup stay in place.
+
+Run `!musicchannel off` in the designated channel to disable cleanup, or run `!musicchannel on` in a different text channel to move it there. The bot remembers the channel and status message across restarts in `music-panel.sqlite3` beside the Python files. If someone deletes the panel, its replacement appears at the current end of the chat.
+
+## Editing the bot
+
+Edit `messages.py` to change Discord replies. `STATUS_LABELS` controls wording such as “Playing” and “Finished”. `status_message()` formats the timestamp and recovery command. `HELP_DESCRIPTIONS` and `HELP_BOTTOM_ORDER` control the help menu. Restart the bot to load your edits.
+
+`discordbot.py` starts the bot and handles commands. `playback.py` manages queues, playback controls, buffering, and stream selection. `seek_stream.py` serves seekable byte ranges to FFmpeg. `replay_cache.py` stores and reads audio for local replay. `status_panel.py` maintains the editable status message and `music_cleanup.py` manages cleanup in the designated channel. Keep the Python modules together when deploying.
+
+Run `python -m unittest discover -s tests -v` to check playback controls, queue order, replay caching, seek recovery, and the empty-channel timeout.
 
 ## Run your own bot
 
