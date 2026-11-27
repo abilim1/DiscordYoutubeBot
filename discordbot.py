@@ -16,10 +16,29 @@ import discord
 from discord.ext import commands
 import yt_dlp
 
+
+class MusicHelpCommand(commands.DefaultHelpCommand):
+    async def send_bot_help(self, mapping):
+        entries = {}
+        for command in await self.filter_commands(self.context.bot.commands, sort=True):
+            usage = f"{self.context.clean_prefix}{command.name} {command.signature}".rstrip()
+            line = f"`{usage}`"
+            if command.short_doc:
+                line += f" — {command.short_doc}"
+            entries[command.name] = line
+
+        bottom_order = ("skip", "stop", "pause", "resume", "cookies", "help")
+        bottom = [entries.pop(name) for name in bottom_order if name in entries]
+        sections = ["\n".join(entries.values()), "\n".join(bottom)]
+        await self.get_destination().send("\n\n".join(filter(None, sections)))
+
+
 intents = discord.Intents.default()
 intents.message_content = True
 
-bot = commands.Bot(command_prefix="!", intents=intents)
+bot = commands.Bot(command_prefix="!", intents=intents, help_command=MusicHelpCommand(
+    command_attrs={"help": "List commands or show how to use one."},
+))
 
 BASE_DIR = Path(__file__).resolve().parent
 COOKIE_FILE = BASE_DIR / "cookies.txt"
@@ -244,8 +263,9 @@ async def select_track(ctx, query, key):
             del pending_choices[key]
 
 
-@bot.command()
+@bot.command(usage="<song name or URL>")
 async def play(ctx, *, query: str):
+    """Search YouTube or queue a track by link."""
     if not ctx.guild or not ctx.author.voice:
         return await ctx.send("Join a voice channel first!")
     key = (ctx.guild.id, ctx.channel.id, ctx.author.id)
@@ -501,6 +521,7 @@ async def skip(ctx):
 
 @bot.command()
 async def queue(ctx):
+    """Show upcoming tracks in playback order."""
     q = get_queue(ctx.guild.id)
     if not q:
         return await ctx.send("Queue is empty.")
@@ -510,6 +531,7 @@ async def queue(ctx):
 
 @bot.command()
 async def cookies(ctx):
+    """Check for the YouTube cookie file and show how to refresh it."""
     status = "✅ found" if COOKIE_FILE.exists() else "❌ missing"
     await ctx.send(f"`cookies.txt` is {status}.\n" + COOKIE_HELP)
 
