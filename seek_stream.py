@@ -2,7 +2,6 @@
 
 import asyncio
 from contextlib import asynccontextmanager
-import logging
 import re
 from secrets import token_urlsafe
 
@@ -73,9 +72,6 @@ async def seekable_media_url(info, cookie_file):
             except Exception as error:
                 if response is None and isinstance(error, HTTPError) and error.status == 416:
                     raise web.HTTPRequestRangeNotSatisfiable() from None
-                # Never log upstream signed URLs or headers.
-                logging.getLogger("discord.music").warning("Seek range failed at byte %d (%s)",
-                                                           offset, type(error).__name__)
                 if response is None:
                     raise web.HTTPBadGateway() from None
                 if request.transport is not None:

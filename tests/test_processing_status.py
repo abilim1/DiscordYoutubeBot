@@ -12,6 +12,23 @@ import playback
 TITLE = "George Michael - Kissing A Fool (Remastered) (Official Video)"
 
 
+class PlaybackPositionTests(unittest.TestCase):
+    def test_refill_silence_preserves_position_and_all_buffered_audio(self):
+        with patch.object(playback.MusicSource, "_spawn_process") as spawn:
+            spawn.return_value.poll.return_value = 0
+            source = playback.MusicSource("fixture", before_options="")
+        self.addCleanup(source.cleanup)
+        self.assertEqual(source.read(), playback.discord.opus.OPUS_SILENCE)
+
+        packets = [bytes([number]) for number in range(source.REFILL_PACKETS)]
+        source._packets.extend(packets[:-1])
+        self.assertEqual(source.read(), playback.discord.opus.OPUS_SILENCE)
+        self.assertEqual(source.played_seconds, 0)
+        source._packets.append(packets[-1])
+        self.assertEqual([source.read() for _ in packets], packets)
+        self.assertAlmostEqual(source.played_seconds, len(packets) * 0.02)
+
+
 class ProcessingStatusTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         guild = SimpleNamespace(id=580)
@@ -55,11 +72,10 @@ class ProcessingStatusTests(unittest.IsolatedAsyncioTestCase):
         return {"url": url + "/audio", "title": TITLE, "duration": 274, "format_id": "1", "protocol": "https"}
 
     def source(self, info, start_at=0):
-        def prime(*_):
+        def prime():
             if messages.BUFFERING_AUDIO in self.stage_displayed:
                 self.assertTrue(self.stage_displayed[messages.BUFFERING_AUDIO].wait(2))
             self.clock.return_value += 0.4
-            return self.clock.return_value
         return SimpleNamespace(prime=prime, played_seconds=215, capture_eof=True, cleanup=Mock())
 
     def handoff(self, source, *, after):

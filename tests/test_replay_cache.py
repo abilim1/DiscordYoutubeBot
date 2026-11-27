@@ -36,13 +36,13 @@ class ReplayCacheTests(unittest.TestCase):
         seek = self.cache.source(1)
         self.addCleanup(seek.cleanup)
         self.assertTrue(seek.is_opus())
-        seek.prime(1, "replay")
+        seek.prime()
         seek.hold_audio = True
         self.assertEqual(seek.read(), discord.opus.OPUS_SILENCE)
         self.assertEqual(seek.played_seconds, 0)
         seek.hold_audio = False
         self.assertEqual(seek.read(), packets[50])
-        first.prime(1, "replay")
+        first.prime()
         self.assertEqual(first.read(), packets[0])
         self.assertEqual([seek.read(), seek.read(), seek.read()], [*packets[51:], b""])
         self.assertEqual(seek.played_seconds, 0.06)

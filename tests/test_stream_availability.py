@@ -61,7 +61,6 @@ class StreamAvailabilityTests(unittest.IsolatedAsyncioTestCase):
             patch.object(playback, "seekable_media_url", return_value=relay),
             patch.object(playback, "stream_source", side_effect=direct),
             patch.object(playback, "play_source", new_callable=AsyncMock),
-            self.assertLogs("discord.music", level="WARNING"),
         ):
             await playback.play_track(self.ctx, self.voice, self.request)
         sleep.assert_awaited_once_with(30)

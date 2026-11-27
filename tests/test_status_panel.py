@@ -63,8 +63,7 @@ class StatusPanelTests(unittest.IsolatedAsyncioTestCase):
             self.channel.get_partial_message.assert_called_once_with(msg.id)
             self.channel.send.assert_awaited_once()
             msg.edit.side_effect = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "")
-            with self.assertLogs("discord.music", level="WARNING"):
-                self.assertIsNone(await restored.show(self.channel, lambda: ["Latest"]))
+            self.assertIsNone(await restored.show(self.channel, lambda: ["Latest"]))
             self.channel.send.assert_awaited_once()
             msg.edit.side_effect = discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "")
             replacement = self.channel.send.return_value = message(1710)

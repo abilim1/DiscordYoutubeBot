@@ -150,9 +150,8 @@ class DashboardFlowTests(unittest.IsolatedAsyncioTestCase):
         following = await self.command("!play https://example.org/next")
         await discordbot.play.callback(following, query="https://example.org/next")
         self.started.clear()
-        with self.assertLogs("discord.music", level="WARNING"):
-            self.end.set()
-            await asyncio.wait_for(self.started.wait(), timeout=2)
+        self.end.set()
+        await asyncio.wait_for(self.started.wait(), timeout=2)
         await discordbot.queue.callback(await self.command("!status"))
         panel = next(msg for msg in self.channel.messages.values() if msg.author.bot)
         self.assertIn('Now Playing - Processed in 3.34 secs\n**"https://example.org/next"**', panel.content)
@@ -164,9 +163,8 @@ class DashboardFlowTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.started.wait(), timeout=2)
         panel = next(msg for msg in self.channel.messages.values() if msg.author.bot)
         task = playback.players[self.guild.id]
-        with self.assertLogs("discord.music", level="WARNING"):
-            self.end.set()
-            await task
+        self.end.set()
+        await task
         await discordbot.queue.callback(await self.command("!status"))
         self.assertIn("Interrupted", panel.content)
         self.assertIn("!play https://example.org/radio --from 0:12", panel.content)

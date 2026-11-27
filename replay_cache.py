@@ -1,10 +1,9 @@
 """A temporary recording of one complete pass of Discord-ready Opus audio."""
 
-import logging
+from contextlib import suppress
 from struct import Struct
 from tempfile import TemporaryFile
 from threading import Lock
-from time import perf_counter
 
 import discord
 
@@ -12,7 +11,6 @@ import discord
 MAX_CACHE_BYTES = 64 * 1024 * 1024
 PACKETS_PER_SECOND = 50
 PACKET_LENGTH = Struct("<H")
-log = logging.getLogger("discord.music")
 
 
 class ReplayCache:
@@ -35,7 +33,7 @@ class ReplayCache:
                 return
             record_size = PACKET_LENGTH.size + len(packet)
             if not packet or len(packet) > 0xffff or self._size + record_size > self.max_bytes:
-                self._discard_recording("packet or cache size limit reached")
+                self._discard_recording()
                 return
             try:
                 if self._file is None:
@@ -43,8 +41,8 @@ class ReplayCache:
                 written = self._file.write(PACKET_LENGTH.pack(len(packet)) + packet)
                 if written != record_size:
                     raise OSError("short write")
-            except OSError as error:
-                self._discard_recording(error)
+            except OSError:
+                self._discard_recording()
                 return
             if self._packet_count % PACKETS_PER_SECOND == 0:
                 self._second_offsets.append(self._size)
@@ -60,8 +58,8 @@ class ReplayCache:
                 return False
             try:
                 self._file.flush()
-            except OSError as error:
-                self._discard_recording(error)
+            except OSError:
+                self._discard_recording()
                 return False
             self.complete = True
             return True
@@ -85,18 +83,15 @@ class ReplayCache:
             if not self._readers:
                 self._close_file()
 
-    def _discard_recording(self, reason):
+    def _discard_recording(self):
         self.failed = True
         self._second_offsets.clear()
         self._close_file()
-        log.info("Replay recording unavailable: %s", reason)
 
     def _close_file(self):
         if self._file is not None:
-            try:
+            with suppress(OSError):
                 self._file.close()
-            except OSError as error:
-                log.warning("Could not close replay recording: %s", error)
             self._file = None
 
     def _packet_at(self, offset):
@@ -124,12 +119,11 @@ class CachedOpusSource(discord.AudioSource):
     def is_opus(self):
         return True
 
-    def prime(self, request_id, path):
+    def prime(self):
         with self._cache._lock:
             if self._closed:
                 raise OSError("Replay source closed.")
             self._first_packet = self._cache._packet_at(self._offset)
-            return perf_counter()
 
     @property
     def played_seconds(self):

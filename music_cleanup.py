@@ -1,7 +1,7 @@
 """Clean up confirmed music commands in each server's designated text channel."""
 
 import asyncio
-import logging
+from contextlib import suppress
 from pathlib import Path
 import sqlite3
 
@@ -10,7 +10,6 @@ import discord
 from discord.ext import commands
 
 
-log = logging.getLogger("discord.music")
 DEFAULT_PATH = Path(__file__).resolve().with_name("music-panel.sqlite3")
 
 
@@ -53,8 +52,7 @@ class MusicCleanup:
                            (guild_id, channel_id))
                 db.execute("INSERT INTO music_cleanup_channels VALUES (?, ?) ON CONFLICT(guild_id) DO NOTHING",
                            (guild_id, channel_id))
-        except sqlite3.Error as error:
-            log.warning("Could not save music cleanup channel: %s", error)
+        except sqlite3.Error:
             return False
         return True
 
@@ -64,16 +62,14 @@ class MusicCleanup:
                 result = db.execute("DELETE FROM music_cleanup_channels WHERE guild_id = ? AND channel_id = ?",
                                     (guild_id, channel_id))
                 return result.rowcount == 1
-        except sqlite3.Error as error:
-            log.warning("Could not disable music cleanup: %s", error)
+        except sqlite3.Error:
             return False
 
     def channel_for(self, guild_id):
         try:
             row = self._db().execute("SELECT channel_id FROM music_cleanup_channels WHERE guild_id = ?",
                                      (guild_id,)).fetchone()
-        except sqlite3.Error as error:
-            log.warning("Could not read music cleanup channel: %s", error)
+        except sqlite3.Error:
             return None
         return row[0] if row else None
 
@@ -91,8 +87,7 @@ class MusicCleanup:
             await message.delete()
         except discord.NotFound:
             pass  # Already removed by a user or moderator.
-        except (discord.HTTPException, ClientError, OSError) as error:
-            log.info("Could not remove music message %s: %s", message.id, error)
+        except (discord.HTTPException, ClientError, OSError):
             return False
         return True
 
@@ -117,7 +112,7 @@ class MusicCleanup:
             return
 
         async with self._locks.setdefault(guild_id, asyncio.Lock()):
-            try:
+            with suppress(sqlite3.Error):
                 with self._db() as db:
                     db.execute("""
                         INSERT OR IGNORE INTO music_cleanup_messages
@@ -147,8 +142,6 @@ class MusicCleanup:
                     with db:
                         db.execute("DELETE FROM music_cleanup_messages WHERE channel_id = ? AND message_id = ?",
                                    (channel.id, old_id))
-            except sqlite3.Error as error:
-                log.warning("Could not track music commands in channel %s: %s", channel.id, error)
 
     async def remove_selection(self, message):
         """Remove a numeric reply only after the search handler accepts it."""

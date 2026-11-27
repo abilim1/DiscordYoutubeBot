@@ -3,9 +3,8 @@
 import asyncio
 from collections import defaultdict
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass, field
-import logging
 from pathlib import Path
 import sqlite3
 
@@ -15,7 +14,6 @@ import discord
 import messages
 
 
-log = logging.getLogger("discord.music")
 STATE_FILE = Path(__file__).resolve().with_name("music-panel.sqlite3")
 
 
@@ -138,14 +136,11 @@ class StatusPanels:
                 panel.last_output = output
             panel.page = page
             if not panel.saved and self.path is not None:
-                try:
+                with suppress(sqlite3.Error):
                     await asyncio.to_thread(self._message_id, channel.id, panel.message.id)
                     panel.saved = True
-                except sqlite3.Error as error:
-                    log.warning("Could not save music status message ID for channel %s: %s", channel.id, error)
             return panel.message
-        except (discord.HTTPException, ClientError, OSError, sqlite3.Error) as error:
-            log.warning("Could not update music status in channel %s: %s", channel.id, error)
+        except (discord.HTTPException, ClientError, OSError, sqlite3.Error):
             return None
 
 

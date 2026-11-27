@@ -114,8 +114,7 @@ class MusicCleanupTests(unittest.IsolatedAsyncioTestCase):
     async def test_unwritable_database_disables_deletions(self):
         with TemporaryDirectory() as folder:
             broken = MusicCleanup(folder)
-            with self.assertLogs("discord.music", level="WARNING"):
-                self.assertFalse(broken.configure(self.guild.id, self.channel.id))
-                await broken.track_command(self.channel.message(10))
-                self.assertFalse(await broken.remove_selection(self.channel.message(12, content="2")))
+            self.assertFalse(broken.configure(self.guild.id, self.channel.id))
+            await broken.track_command(self.channel.message(10))
+            self.assertFalse(await broken.remove_selection(self.channel.message(12, content="2")))
         self.assertEqual(self.channel.deleted, [])

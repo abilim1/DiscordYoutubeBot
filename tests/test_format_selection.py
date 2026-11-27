@@ -7,7 +7,7 @@ import playback
 
 
 class FormatSelectionTests(unittest.TestCase):
-    def resolve(self, *, check_formats=False, rejected=(), request_id=None):
+    def resolve(self, *, check_formats=False, rejected=()):
         # Use yt-dlp's real format selector. Only the extractor input and network reads are fixtures.
         url = "https://example.test/watch"
         formats = [
@@ -44,8 +44,7 @@ class FormatSelectionTests(unittest.TestCase):
             patch.object(yt_dlp.YoutubeDL, "dl", probe),
             patch.object(yt_dlp.YoutubeDL, "report_warning"),
         ):
-            selected = playback.resolve_stream(url, use_cookies=False, check_formats=check_formats,
-                                               request_id=request_id)
+            selected = playback.resolve_stream(url, use_cookies=False, check_formats=check_formats)
         return selected["format_id"], probes
 
     def test_initial_lookup_selects_preferred_audio_without_probing(self):
@@ -58,11 +57,3 @@ class FormatSelectionTests(unittest.TestCase):
     def test_recovery_falls_back_to_other_audio_if_opus_is_unavailable(self):
         result = self.resolve(check_formats=True, rejected={"251", "250"})
         self.assertEqual(result, ("140", ["251", "250", "140"]))
-
-    def test_checked_lookup_logs_only_time_spent_in_actual_probes(self):
-        # Two probes take 2s and 3s, with 8s of unrelated work between them.
-        with (patch.object(playback, "perf_counter", side_effect=[100, 102, 110, 113]),
-              self.assertLogs("discord.music", level="INFO") as logs):
-            selected = self.resolve(check_formats=True, rejected={"251"}, request_id=123)
-        self.assertEqual(selected, ("250", ["251", "250"]))
-        self.assertEqual(logs.output, ["INFO:discord.music:request=123 format_validation probes=2 probe_wall=5.000s"])

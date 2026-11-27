@@ -7,11 +7,9 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
 from itertools import count
 import json
-import logging
 from math import ceil, isfinite
 from pathlib import Path
 import random
-import re
 import shlex
 import shutil
 import subprocess
@@ -41,7 +39,6 @@ players = {}
 current_tracks = {}
 voice_locks = {}
 idle_timers = {}
-music_log = logging.getLogger("discord.music")
 PIPE_INPUT_OPTIONS = "-protocol_whitelist pipe,fd -analyzeduration 200000 -probesize 32768"
 PROGRESS_INTERVAL = 5
 REPLAY_DELAY = 3
@@ -50,7 +47,7 @@ IDLE_DISCONNECT_SECONDS = 60
 
 @dataclass(frozen=True)
 class ResolvedStream:
-    # Keep the selected format only. Its signed URL and cookies must never appear in logs.
+    # The selected format can contain a signed URL and cookies.
     info: dict = field(repr=False)
     path: str
     use_cookies: bool
@@ -71,7 +68,7 @@ class TrackRequest:
     url: str
     title: str
     status: discord.Message
-    selected_at: float
+    processing_started_at: float
     start_at: int = 0
     status_callback: Callable[["TrackRequest", str], Awaitable[None]] | None = field(
         default=None, kw_only=True, repr=False
@@ -87,7 +84,6 @@ class TrackRequest:
     repeat_enabled: bool = field(default=False, init=False)
     playback_state: PlaybackState = field(default=PlaybackState.LOADING, init=False)
     processing_stage: str = field(default=messages.FINDING_STREAM, init=False)
-    processing_started_at: float = field(init=False)
     processed_seconds: float | None = field(default=None, init=False)
     _stage_task: asyncio.Task | None = field(default=None, init=False, repr=False)
     replay_cache: ReplayCache | None = field(default=None, init=False, repr=False)
@@ -97,14 +93,12 @@ class TrackRequest:
     attempt: asyncio.Task | None = field(default=None, init=False, repr=False)
     next_seek: int | None = field(default=None, init=False)
     resolved_stream: ResolvedStream | None = field(default=None, init=False, repr=False)
-    seek_requested_at: float | None = field(default=None, init=False, repr=False)
     _edit_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     _last_content: str | None = field(default=None, init=False, repr=False)
     _terminal: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self):
         self.checkpoint = self.start_at
-        self.processing_started_at = self.selected_at
         self._last_content = getattr(self.status, "content", None)
 
     @property
@@ -194,23 +188,14 @@ class TrackRequest:
             elif content != self._last_content:
                 await self.status.edit(content=content, allowed_mentions=discord.AllowedMentions.none())
         except (discord.HTTPException, ClientError, OSError):
-            music_log.warning("Could not edit playback status %s", self.status.id)
-        else:
-            self._last_content = content
+            return
+        self._last_content = content
 
 
 def get_queue(guild_id):
     if guild_id not in queues:
         queues[guild_id] = deque()
     return queues[guild_id]
-
-
-def clean_error(err):
-    text = re.sub(r"\x1b\[[0-9;]*m", "", str(err))
-    text = re.sub(r"ERROR:\s*", "", text).strip()
-    text = re.sub(r"https?://\S+", "[URL]", text, flags=re.I)
-    text = re.sub(r"(?i)\b(cookie|authorization|token|signature|sig)\s*[:=].*", r"\1=[redacted]", text)
-    return text[:1500]
 
 
 def is_cookie_error(err):
@@ -226,6 +211,7 @@ def ytdlp_opts():
     return {
         "format": "bestaudio[protocol=https][acodec=opus]/bestaudio[protocol=https]/bestaudio/best",
         "quiet": True,
+        "no_warnings": True,
         "noplaylist": True,
         "js_runtimes": {"node": {}},
         "cachedir": str(BASE_DIR / "yt-dlp-cache"),
@@ -244,41 +230,16 @@ def search_tracks(query):
         ]
 
 
-class _CheckedYoutubeDL(yt_dlp.YoutubeDL):
-    """Time the test downloads yt-dlp uses to validate candidate formats."""
-
-    def __init__(self, opts):
-        super().__init__(opts)
-        self.probe_count = 0
-        self.probe_seconds = 0.0
-
-    def dl(self, name, info, subtitle=False, test=False):
-        if not test:
-            return super().dl(name, info, subtitle=subtitle, test=False)
-        self.probe_count += 1
-        started = perf_counter()
-        try:
-            return super().dl(name, info, subtitle=subtitle, test=True)
-        finally:
-            self.probe_seconds += perf_counter() - started
-
-
-def resolve_stream(url, *, use_cookies=True, check_formats=False, request_id=None):
+def resolve_stream(url, *, use_cookies=True, check_formats=False):
     opts = ytdlp_opts()
     if check_formats:
         # yt-dlp's True probes every format. 'selected' checks candidates until a usable one is found.
         opts.update(check_formats="selected", socket_timeout=15, retries=1, fragment_retries=1,
                     external_downloader={"m3u8": "native"})
-    downloader = _CheckedYoutubeDL if check_formats else yt_dlp.YoutubeDL
-    with downloader(opts) as ydl:
+    with yt_dlp.YoutubeDL(opts) as ydl:
         if use_cookies and COOKIE_FILE.is_file():
             ydl.cookiejar.load(str(COOKIE_FILE))
-        try:
-            info = ydl.extract_info(url, download=False)
-        finally:
-            if check_formats and request_id is not None:
-                music_log.info("request=%s format_validation probes=%d probe_wall=%.3fs",
-                               request_id, ydl.probe_count, ydl.probe_seconds)
+        info = ydl.extract_info(url, download=False)
         if info and "entries" in info:
             info = next((entry for entry in info["entries"] if entry), None)
         if not info or not (info.get("url") or "").startswith(("https://", "http://")):
@@ -311,20 +272,18 @@ class MusicSource(discord.FFmpegOpusAudio):
         self._closed = False
         self._eof = False
         self._played_packets = 0
-        self._silence_packets = 0
-        self._total_silence_packets = 0
+        self._refilling = False
         # Stream copy preserves the input packet duration. Discord reads 20 ms at a time.
         super().__init__(url, before_options=before_options,
                          options="-vn -frame_duration 20 -page_duration 20000 -flush_packets 1")
 
     def _spawn_process(self, args, **kwargs):
+        kwargs["stderr"] = subprocess.DEVNULL
         if self.input_stream is not None:
             kwargs["stdin"] = self.input_stream
         return super()._spawn_process(args, **kwargs)
 
-    def prime(self, request_id, path):
-        self._request_id = request_id
-        self._path = path
+    def prime(self):
         # Preserve the startup error and retry behavior before starting the reader.
         packet = super().read()
         while packet.startswith((b"OpusHead", b"OpusTags")):
@@ -337,16 +296,14 @@ class MusicSource(discord.FFmpegOpusAudio):
             if sys.platform.startswith("linux") and status == 8:
                 raise RetryableStreamOpenError("FFmpeg ended before the first audio frame (exit code 8).")
             raise RuntimeError(f"FFmpeg ended before the first audio frame (exit code {status}).")
-        first_frame_at = perf_counter()
         if self.capture is not None:
             self.capture.append(packet)
         with self._condition:
             self._packets.append(packet)
-            self._reader = Thread(target=self._fill_buffer, name=f"music-buffer-{request_id}", daemon=True)
+            self._reader = Thread(target=self._fill_buffer, daemon=True)
             self._reader.start()
             self._condition.wait_for(lambda: len(self._packets) >= self.START_PACKETS or self._eof,
                                      timeout=0.25)
-        return first_frame_at
 
     def _fill_buffer(self):
         try:
@@ -388,18 +345,11 @@ class MusicSource(discord.FFmpegOpusAudio):
             if self.hold_audio:
                 return discord.opus.OPUS_SILENCE
             # Keep voice on its 20 ms clock while waiting. Only real audio advances the song.
-            minimum = self.REFILL_PACKETS if self._silence_packets else 1
+            minimum = self.REFILL_PACKETS if self._refilling else 1
             if len(self._packets) < minimum and not self._eof:
-                self._silence_packets += 1
-                self._total_silence_packets += 1
-                if self._silence_packets == 10:
-                    music_log.warning("request=%s path=%s audio underrun at %.2fs", self._request_id,
-                                      self._path, self._played_packets * 0.02)
+                self._refilling = True
                 return discord.opus.OPUS_SILENCE
-            if self._silence_packets >= 10:
-                music_log.info("request=%s path=%s audio resumed after %.2fs of silence", self._request_id,
-                               self._path, self._silence_packets * 0.02)
-            self._silence_packets = 0
+            self._refilling = False
             self._played_packets += 1
             packet = self._packets.popleft()
             self._condition.notify()
@@ -418,10 +368,6 @@ class MusicSource(discord.FFmpegOpusAudio):
             # A reader can be waiting on FFmpeg, or on a full buffer during a pause.
             self._process.kill()
             self._reader.join()
-        if self._reader is not None:
-            music_log.info("request=%s path=%s audio summary played=%.2fs buffer_silence=%.2fs",
-                           self._request_id, self._path, self._played_packets * 0.02,
-                           self._total_silence_packets * 0.02)
         super().cleanup()
 
 
@@ -445,7 +391,6 @@ def playback_error(error, default=messages.AUDIO_LOAD_FAILED):
 
 
 async def play_source(ctx, vc, source, request, stream, *, open_timeout=20):
-    path = stream.path if stream is not None else "local"
     if stream is not None and request.capture_replay and request.repeat_enabled and not request.is_live:
         # Each startup fallback gets its own recording. A disk/size failure disables
         # further recording for this track while allowing its remote repeats to play.
@@ -453,8 +398,7 @@ async def play_source(ctx, vc, source, request, stream, *, open_timeout=20):
             request.discard_audio_cache()
             source.capture = request.replay_cache = ReplayCache()
     loop = asyncio.get_running_loop()
-    opened_at = perf_counter()
-    ready = loop.run_in_executor(None, source.prime, request.status.id, path)
+    ready = loop.run_in_executor(None, source.prime)
     finished = loop.create_future()
     handed_to_voice = False
 
@@ -467,20 +411,17 @@ async def play_source(ctx, vc, source, request, stream, *, open_timeout=20):
         if not done:
             raise StreamOpenError("Timed out waiting for the first audio frame.")
         try:
-            first_frame_at = ready.result()
+            ready.result()
         except RetryableStreamOpenError:
             raise
         except Exception as error:
             raise StreamOpenError(str(error)) from error
-        music_log.info("request=%s path=%s first-frame wait=%.3fs", request.status.id,
-                       path, first_frame_at - opened_at)
         if ctx.voice_client is not vc or not vc.is_connected():
             raise RuntimeError("Voice disconnected before playback started.")
         source.hold_audio = request.paused
         vc.play(source, after=lambda error: loop.call_soon_threadsafe(complete, error))
         handed_to_voice = True
-        playing_at = perf_counter()
-        request.processed_seconds = playing_at - request.processing_started_at
+        request.processed_seconds = perf_counter() - request.processing_started_at
         request.source = source
         if stream is not None and not request.is_live:
             request.resolved_stream = stream
@@ -488,14 +429,6 @@ async def play_source(ctx, vc, source, request, stream, *, open_timeout=20):
         request.checkpoint = request.start_at
         if request.paused:
             vc.pause()
-        if request.seek_requested_at is None and (request.capture_replay or stream is None):
-            music_log.info("request=%s path=%s replay started", request.status.id, path)
-        elif request.seek_requested_at is None:
-            music_log.info("request=%s path=%s selection to playing=%.3fs", request.status.id,
-                           path, playing_at - request.selected_at)
-        else:
-            music_log.info("request=%s path=%s seek to playing=%.3fs", request.status.id,
-                           path, playing_at - request.seek_requested_at)
         next_edit = loop.time() + PROGRESS_INTERVAL
         await request.show(PlaybackState.PLAYING)
         while not finished.done():
@@ -528,29 +461,6 @@ async def play_source(ctx, vc, source, request, stream, *, open_timeout=20):
             request.source = None
 
 
-def describe_ytdlp_error(diagnostics, status, request_id):
-    size = diagnostics.seek(0, 2)
-    diagnostics.seek(max(0, size - 16384))
-    lines = diagnostics.read().decode("utf-8", errors="replace").splitlines()
-    errors = [line for line in lines if "ERROR:" in line.upper()]
-    last = (errors or lines or ["No diagnostic text"])[-1]
-    music_log.warning("request=%s yt-dlp exit=%s detail=%s", request_id, status, clean_error(last)[:500])
-    details = "\n".join(errors[-1:] or lines[-3:]).lower()
-    if "403" in details or "forbidden" in details:
-        return "YouTube denied yt-dlp's media request (HTTP 403)."
-    if "sign in" in details or "not a bot" in details:
-        return "YouTube requested sign-in while fetching audio."
-    if "format is not available" in details or "no video formats" in details:
-        return "yt-dlp found no downloadable audio format."
-    if "timed out" in details or "timeout" in details:
-        return "yt-dlp timed out reading from the media server."
-    if "connection reset" in details or "connection was closed" in details:
-        return "The media connection closed while yt-dlp was reading audio."
-    if "bytes read" in details or "content too short" in details:
-        return "yt-dlp received only part of the expected audio data."
-    return f"yt-dlp could not deliver the audio stream (exit code {status}). Console reference: {request_id}."
-
-
 def uses_seek_relay(info):
     return (info.get("extractor_key") == "Youtube" and info.get("protocol") == "https"
             and bool((info.get("downloader_options") or {}).get("http_chunk_size")))
@@ -566,7 +476,6 @@ async def play_resolved(ctx, vc, request, stream):
         remaining = ceil(available_at) - time()
         if remaining > 0:
             request.processing(messages.WAITING_FOR_STREAM)
-            music_log.info("request=%s path=%s availability_wait=%.3fs", request.status.id, stream.path, remaining)
             await asyncio.sleep(remaining)
             require_voice(ctx, vc)
     request.processing(messages.BUFFERING_AUDIO)
@@ -602,8 +511,8 @@ async def play_resolved(ctx, vc, request, stream):
         info_file = Path(folder) / "stream.json"
         info_file.write_text(json.dumps(yt_dlp.YoutubeDL.sanitize_info(info.copy())), encoding="utf-8")
         args.extend(["--load-info-json", str(info_file), "-f", info["format_id"]])
-        with tempfile.TemporaryFile(dir=folder) as diagnostics, subprocess.Popen(
-            args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=diagnostics, cwd=folder,
+        with subprocess.Popen(
+            args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=folder,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ) as producer:
             try:
@@ -611,21 +520,13 @@ async def play_resolved(ctx, vc, request, stream):
                                      input_stream=producer.stdout)
                 # FFmpeg inherited the read end. Closing our copy also propagates broken pipes.
                 producer.stdout.close()
-                try:
-                    await play_source(ctx, vc, source, request, stream,
-                                      open_timeout=60 if stream.path == "retry" else 20)
-                except Exception as error:
-                    if producer.poll():
-                        detail = describe_ytdlp_error(diagnostics, producer.returncode, request.status.id)
-                        if isinstance(error, StreamOpenError):
-                            raise StreamOpenError(detail) from error
-                        raise RuntimeError(detail) from error
-                    raise
+                await play_source(ctx, vc, source, request, stream,
+                                  open_timeout=60 if stream.path == "retry" else 20)
                 if source.capture is not None:
                     # EOF on FFmpeg's stdout can precede the downloader's exit status.
                     await asyncio.to_thread(producer.wait, timeout=3)
                 if producer.poll():
-                    raise RuntimeError(describe_ytdlp_error(diagnostics, producer.returncode, request.status.id))
+                    raise RuntimeError("The downloader could not finish the audio stream.")
             finally:
                 if producer.poll() is None:
                     producer.kill()
@@ -649,20 +550,10 @@ def require_voice(ctx, vc):
 
 async def lookup_stream(request, *, use_cookies=True, check_formats=False):
     request.processing(messages.REFRESHING_STREAM if check_formats else messages.FINDING_STREAM)
-    started = perf_counter()
-    try:
-        info = await asyncio.to_thread(resolve_stream, request.url, use_cookies=use_cookies,
-                                       check_formats=check_formats, request_id=request.status.id)
-    finally:
-        music_log.info("request=%s YouTube lookup=%.3fs format_check=%s", request.status.id,
-                       perf_counter() - started, "selected" if check_formats else "default")
+    info = await asyncio.to_thread(resolve_stream, request.url, use_cookies=use_cookies, check_formats=check_formats)
 
     request.apply_metadata(info)
     validate_start(request)
-    youtube = info.get("extractor_key") == "Youtube"
-    if youtube:
-        music_log.info("request=%s youtube_id=%s format=%s protocol=%s", request.status.id,
-                       info.get("id"), info.get("format_id"), info.get("protocol"))
     if check_formats:
         path = "retry"
     elif uses_seek_relay(info) and info.get("vcodec") == "none":
@@ -686,9 +577,8 @@ async def lookup_stream(request, *, use_cookies=True, check_formats=False):
 async def play_track(ctx, vc, request, *, seeking=False, replaying=False):
     request.playback_state = PlaybackState.SEEKING if seeking else PlaybackState.LOADING
     request.processed_seconds = None
-    if seeking or replaying:
-        request.processing_started_at = (request.seek_requested_at if seeking and request.seek_requested_at is not None
-                                         else perf_counter())
+    if replaying:
+        request.processing_started_at = perf_counter()
     if request.replay_cache is not None and request.replay_cache.complete:
         request.processing(messages.OPENING_REPLAY)
         validate_start(request)
@@ -716,7 +606,6 @@ async def play_track(ctx, vc, request, *, seeking=False, replaying=False):
                 require_voice(ctx, vc)
         # Retain the prior credentials/route if another seek cancels this refresh.
         # The cache is replaced only after the new source reaches voice playback.
-        music_log.info("request=%s refreshing stream for %s", request.status.id, "seek" if seeking else "replay")
         stream = await lookup_stream(request, use_cookies=cached.use_cookies, check_formats=True)
         require_voice(ctx, vc)
         if cached.path == "direct":
@@ -732,13 +621,9 @@ async def play_track(ctx, vc, request, *, seeking=False, replaying=False):
                 raise
             require_voice(ctx, vc)
             alternative = "retry" if stream.path == "direct" else "direct"
-            music_log.info("request=%s refreshed %s open failed; trying %s", request.status.id,
-                           stream.path, alternative)
             await play_resolved(ctx, vc, request, replace(stream, path=alternative))
         return
 
-    music_log.info("request=%s selection to lookup=%.3fs", request.status.id,
-                   perf_counter() - request.selected_at)
     try:
         stream = await lookup_stream(request)
     except yt_dlp.utils.DownloadError as error:
@@ -747,7 +632,6 @@ async def play_track(ctx, vc, request, *, seeking=False, replaying=False):
                                                 "the page needs to be reloaded")):
             raise
         require_voice(ctx, vc)
-        music_log.info("request=%s retry after extractor error", request.status.id)
         stream = await lookup_stream(request, use_cookies=False, check_formats=True)
     require_voice(ctx, vc)
     if stream.path == "chunked":
@@ -756,17 +640,14 @@ async def play_track(ctx, vc, request, *, seeking=False, replaying=False):
             return
         except StreamOpenError:
             require_voice(ctx, vc)
-            music_log.warning("request=%s chunked stream failed before playback; trying direct FFmpeg",
-                              request.status.id)
             stream = replace(stream, path="direct")
 
     try:
         await play_resolved(ctx, vc, request, stream)
-    except RetryableStreamOpenError as error:
+    except RetryableStreamOpenError:
         if stream.path != "direct":
             raise
         require_voice(ctx, vc)
-        music_log.info("request=%s retrying direct stream with yt-dlp: %s", request.status.id, error)
         stream = await lookup_stream(request, use_cookies=True, check_formats=True)
         require_voice(ctx, vc)
         await play_resolved(ctx, vc, request, stream)
@@ -797,10 +678,9 @@ def refresh_idle_timer(vc, channel=None):
 async def disconnect_if_empty(guild, vc, channel_id):
     try:
         await asyncio.sleep(IDLE_DISCONNECT_SECONDS)
-        if await disconnect_playback(guild, if_empty=(vc, channel_id)):
-            music_log.info("Disconnected from empty voice channel %s in guild %s", channel_id, guild.id)
-    except (discord.DiscordException, ClientError, OSError) as error:
-        music_log.warning("Could not disconnect from empty voice channel %s: %s", channel_id, clean_error(error))
+        await disconnect_playback(guild, if_empty=(vc, channel_id))
+    except (discord.DiscordException, ClientError, OSError):
+        pass
     finally:
         timer = idle_timers.get(guild.id)
         if timer is not None and timer[2] is asyncio.current_task():
@@ -845,8 +725,7 @@ async def enqueue(ctx, request):
                 vc = await channel.connect()
             elif vc.channel != channel:
                 await vc.move_to(channel)
-        except Exception as error:
-            music_log.warning("Voice connection failed for guild %s: %s", guild_id, clean_error(error))
+        except Exception:
             await request.fail(messages.VOICE_CONNECT_FAILED)
             return
         refresh_idle_timer(vc)
@@ -895,7 +774,6 @@ async def play_with_repeats(ctx, vc, request, *, seeking=False):
             if not request.repeat_enabled or request.is_live or not await wait_for_replay(request):
                 return
             request.start_at = request.checkpoint = 0
-            request.seek_requested_at = None
             seeking = False
             replaying = True
     finally:
@@ -944,8 +822,6 @@ async def play_queue(ctx, vc):
             except PlaybackInputError as error:
                 await request.fail(str(error))
             except Exception as error:
-                music_log.warning("request=%s playback interrupted (%s): %s",
-                                  request.status.id, type(error).__name__, clean_error(error))
                 detail = playback_error(error, default=None)
                 await request.show(PlaybackState.INTERRUPTED, detail=detail)
             finally:
@@ -1014,7 +890,7 @@ async def seek_current(ctx, seconds):
     if error:
         return await ctx.send(error)
     request.next_seek = seconds
-    request.seek_requested_at = perf_counter()
+    request.processing_started_at = perf_counter()
     if not request.attempt.cancelling():
         request.attempt.cancel()
 

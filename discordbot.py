@@ -1,6 +1,5 @@
 import asyncio
 import json
-import logging
 import re
 from itertools import chain
 from pathlib import Path
@@ -45,7 +44,6 @@ bot = MusicBot(command_prefix="!", intents=intents, help_command=MusicHelpComman
 ))
 bot.before_invoke(begin_music_command)
 
-music_log = logging.getLogger("discord.music")
 pending_choices = {}
 status_channels = {}
 last_results = {}
@@ -152,12 +150,11 @@ async def play(ctx, *, query: str = ""):
         try:
             track = await select_track(ctx, query, key)
         except Exception as error:
-            music_log.warning("Search failed (%s)", type(error).__name__)
             return await ctx.send(playback.playback_error(error, messages.SEARCH_FAILED))
         if not track:
             return
 
-    selected_at = perf_counter()
+    processing_started_at = perf_counter()
     url, title = track
     remember_channel(ctx)
 
@@ -183,7 +180,8 @@ async def play(ctx, *, query: str = ""):
                 last_results.pop(ctx.guild.id, None)
         await refresh_status(ctx.guild)
 
-    request = playback.TrackRequest(url, title, ctx.message, selected_at, start_at=start_at, status_callback=on_status)
+    request = playback.TrackRequest(url, title, ctx.message, processing_started_at, start_at=start_at,
+                                    status_callback=on_status)
     await playback.enqueue(ctx, request)
 
 
@@ -380,7 +378,6 @@ async def on_ready():
     for guild in bot.guilds:
         if cleanup.channel_for(guild.id):
             await refresh_status(guild)
-    music_log.info("Bot is online as %s. Audio uses buffered 20 ms Opus frames.", bot.user)
 
 
 def load_discord_token():
@@ -399,4 +396,4 @@ def load_discord_token():
 
 
 if __name__ == "__main__":
-    bot.run(load_discord_token())
+    bot.run(load_discord_token(), log_handler=None)
