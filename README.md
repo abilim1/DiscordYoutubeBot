@@ -13,8 +13,10 @@ For full YouTube support, install Node.js 22 or newer and make sure `node --vers
 From the folder containing `discordbot.py`, install the Python dependencies:
 
 ```sh
-python -m pip install -U "discord.py[voice]" "yt-dlp[default]"
+python -m pip install -U "discord.py[voice]==2.7.1" "davey==0.1.6" "yt-dlp[default]"
 ```
+
+`discord.py` 2.7.1 uses the voice encryption API from `davey` 0.1.6. Installing `davey` 0.2.0 alongside it can leave the bot showing a green speaking ring while listeners hear silence. Check the versions with `python -m discord --version` in the bot's environment and restart the bot after changing either package. [davey 0.2.0 release notes](https://github.com/Snazzah/davey/releases/tag/py-0.2.0)
 
 ## Discord token
 
