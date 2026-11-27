@@ -9,6 +9,7 @@ import sys
 import tempfile
 from time import perf_counter
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
 from collections import deque
 from threading import Condition, Thread
@@ -21,7 +22,7 @@ import yt_dlp
 class MusicHelpCommand(commands.DefaultHelpCommand):
     async def send_bot_help(self, mapping):
         entries = {}
-        for command in await self.filter_commands(self.context.bot.commands, sort=True):
+        for command in await self.filter_commands(chain.from_iterable(mapping.values()), sort=True):
             usage = f"{self.context.clean_prefix}{command.name} {command.signature}".rstrip()
             line = f"`{usage}`"
             if command.short_doc:
@@ -50,7 +51,7 @@ current_tracks = {}
 voice_locks = {}
 pending_choices = {}
 music_log = logging.getLogger("discord.music")
-RETRY_INPUT_OPTIONS = "-protocol_whitelist pipe,fd -analyzeduration 200000 -probesize 32768"
+PIPE_INPUT_OPTIONS = "-protocol_whitelist pipe,fd -analyzeduration 200000 -probesize 32768"
 
 
 @dataclass
@@ -445,7 +446,7 @@ async def play_source(ctx, vc, source, request, *, path="direct", open_timeout=2
             vc.stop()
 
 
-def retry_error(diagnostics, status, request_id):
+def describe_ytdlp_error(diagnostics, status, request_id):
     size = diagnostics.seek(0, 2)
     diagnostics.seek(max(0, size - 16384))
     lines = diagnostics.read().decode("utf-8", errors="replace").splitlines()
@@ -454,18 +455,18 @@ def retry_error(diagnostics, status, request_id):
     last = re.sub(r"https?://\S+", "[URL]", clean_error(last), flags=re.I)
     last = re.sub(r"(?i)\b(cookie|authorization|token|signature|sig)\s*[:=].*", r"\1=[redacted]", last)
     music_log.warning("request=%s yt-dlp exit=%s detail=%s", request_id, status, last[:500])
-    details = ("\n".join(errors[-1:] or lines[-3:])).lower().encode()
-    if b"403" in details or b"forbidden" in details:
+    details = "\n".join(errors[-1:] or lines[-3:]).lower()
+    if "403" in details or "forbidden" in details:
         return "YouTube denied yt-dlp's media request (HTTP 403)."
-    if b"sign in" in details or b"not a bot" in details:
+    if "sign in" in details or "not a bot" in details:
         return "YouTube requested sign-in while fetching audio."
-    if b"format is not available" in details or b"no video formats" in details:
+    if "format is not available" in details or "no video formats" in details:
         return "yt-dlp found no downloadable audio format."
-    if b"timed out" in details or b"timeout" in details:
+    if "timed out" in details or "timeout" in details:
         return "yt-dlp timed out reading from the media server."
-    if b"connection reset" in details or b"connection was closed" in details:
+    if "connection reset" in details or "connection was closed" in details:
         return "The media connection closed while yt-dlp was reading audio."
-    if b"bytes read" in details or b"content too short" in details:
+    if "bytes read" in details or "content too short" in details:
         return "yt-dlp received only part of the expected audio data."
     return f"yt-dlp could not deliver the audio stream (exit code {status}). Console reference: {request_id}."
 
@@ -500,7 +501,7 @@ async def play_ytdlp(ctx, vc, request, *, use_cookies, info=None):
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ) as producer:
             try:
-                source = MusicSource("pipe:0", before_options=RETRY_INPUT_OPTIONS,
+                source = MusicSource("pipe:0", before_options=PIPE_INPUT_OPTIONS,
                                      input_stream=producer.stdout)
                 # FFmpeg inherited the read end. Closing our copy also propagates broken pipes.
                 producer.stdout.close()
@@ -508,13 +509,13 @@ async def play_ytdlp(ctx, vc, request, *, use_cookies, info=None):
                     await play_source(ctx, vc, source, request, path=path, open_timeout=60 if info is None else 20)
                 except Exception as error:
                     if producer.poll():
-                        detail = retry_error(diagnostics, producer.returncode, request.status.id)
+                        detail = describe_ytdlp_error(diagnostics, producer.returncode, request.status.id)
                         if isinstance(error, StreamOpenError):
                             raise StreamOpenError(detail) from error
                         raise RuntimeError(detail) from error
                     raise
                 if producer.poll():
-                    raise RuntimeError(retry_error(diagnostics, producer.returncode, request.status.id))
+                    raise RuntimeError(describe_ytdlp_error(diagnostics, producer.returncode, request.status.id))
             finally:
                 if producer.poll() is None:
                     producer.kill()
